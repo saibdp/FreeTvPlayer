@@ -4,20 +4,24 @@ import java.text.Normalizer
 
 enum class Kind { LIVE, VOD }
 
+/**
+ * One playlist entry. Kept small on purpose: big playlists (150,000+ entries) must fit in
+ * a TV's memory. Group strings are shared between entries, and only one search key is kept.
+ */
 class Channel(
     val name: String,
     val url: String,
     val logo: String?,
     val group: String,
     val kind: Kind,
+    /** Normalized group text, shared by every entry of the same group. */
+    val groupKey: String,
 ) {
     /** YouTube / Twitch pages are not media streams; they get handed to the matching app. */
     val isExternal: Boolean = EXTERNAL_HOSTS.any { url.contains(it, ignoreCase = true) }
 
-    /** Precomputed once at load time so search only does cheap substring checks. */
+    /** Normalized name for search (lowercase, no accents or punctuation). */
     val nameKey: String = SearchIndex.normalize(name)
-    val searchKey: String = nameKey + " " + SearchIndex.normalize(group)
-    val compactKey: String = searchKey.replace(" ", "")
 
     private companion object {
         val EXTERNAL_HOSTS = listOf("youtube.com", "youtu.be", "twitch.tv")
@@ -25,9 +29,10 @@ class Channel(
 }
 
 /**
- * Minimal parser for extended M3U playlists:
+ * Parser for extended M3U playlists, reading line by line (never the whole file at once):
  *
  *   #EXTINF:-1 tvg-name="..." tvg-logo="..." group-title="...",Display Name
+ *   #EXTGRP:...            (optional, ignored)
  *   http://host/stream
  */
 object M3uParser {
@@ -47,10 +52,13 @@ object M3uParser {
         RegexOption.IGNORE_CASE,
     )
 
-    fun parse(text: String): List<Channel> {
+    /** [onProgress] is called every 5,000 entries with the count so far. */
+    fun parse(lines: Sequence<String>, onProgress: (Int) -> Unit = {}): List<Channel> {
         val result = ArrayList<Channel>()
+        // group-title -> (shared group string, shared normalized key)
+        val groups = HashMap<String, Pair<String, String>>()
         var pendingInfo: String? = null
-        for (raw in text.lineSequence()) {
+        for (raw in lines) {
             val line = raw.trim()
             when {
                 line.isEmpty() -> Unit
@@ -60,26 +68,45 @@ object M3uParser {
                     val info = pendingInfo
                     pendingInfo = null
                     // Skips placeholders such as "[NO PUBLIC STREAM]"
-                    if (info != null && line.contains("://")) result.add(build(info, line))
+                    if (info != null && line.contains("://")) {
+                        result.add(build(info, line, groups))
+                        if (result.size % 5_000 == 0) onProgress(result.size)
+                    }
                 }
             }
         }
+        result.trimToSize()
         return result
     }
 
-    private fun build(info: String, url: String): Channel {
-        val attrs = attrRegex.findAll(info)
-            .associate { it.groupValues[1].lowercase() to it.groupValues[2].trim() }
+    fun parse(text: String): List<Channel> = parse(text.lineSequence())
+
+    private fun build(info: String, url: String, groups: HashMap<String, Pair<String, String>>): Channel {
+        var logo: String? = null
+        var groupTitle: String? = null
+        var tvgName: String? = null
+        var type: String? = null
+        for (m in attrRegex.findAll(info)) {
+            val value = m.groupValues[2].trim()
+            when (m.groupValues[1].lowercase()) {
+                "tvg-logo" -> logo = value.takeIf { it.isNotEmpty() }
+                "group-title" -> groupTitle = value
+                "tvg-name" -> tvgName = value
+                "tvg-type", "type" -> type = value.lowercase()
+            }
+        }
         val name = displayName(info)
-            .ifBlank { attrs["tvg-name"].orEmpty() }
+            .ifBlank { tvgName.orEmpty() }
             .ifBlank { url }
-        val group = attrs["group-title"]?.takeIf { it.isNotBlank() } ?: "Other"
+        val title = groupTitle?.takeIf { it.isNotBlank() } ?: "Other"
+        val (group, groupKey) = groups.getOrPut(title) { title to SearchIndex.normalize(title) }
         return Channel(
             name = name,
             url = url,
-            logo = attrs["tvg-logo"]?.takeIf { it.isNotBlank() },
+            logo = logo,
             group = group,
-            kind = classify(url, group, duration(info), attrs),
+            kind = classify(url, group, duration(info), type),
+            groupKey = groupKey,
         )
     }
 
@@ -88,14 +115,13 @@ object M3uParser {
      * (path segment, then file extension); then explicit type attributes,
      * a positive #EXTINF duration, and finally VOD-style group names.
      */
-    fun classify(url: String, group: String, duration: Int?, attrs: Map<String, String>): Kind {
+    fun classify(url: String, group: String, duration: Int?, type: String?): Kind {
         val path = url.substringAfter("://").substringAfter('/', "")
             .substringBefore('?').substringBefore('#')
         if (VOD_PATH.containsMatchIn("/$path")) return Kind.VOD
         val ext = path.substringAfterLast('/').substringAfterLast('.', "").lowercase()
         if (ext in VOD_EXTENSIONS) return Kind.VOD
         if (ext in LIVE_EXTENSIONS) return Kind.LIVE
-        val type = (attrs["tvg-type"] ?: attrs["type"]).orEmpty().lowercase()
         if (type in setOf("movie", "movies", "vod", "series")) return Kind.VOD
         if (type in setOf("live", "stream", "channel")) return Kind.LIVE
         if (duration != null && duration > 0) return Kind.VOD
@@ -150,11 +176,38 @@ object SearchIndex {
         for (i in all.indices) {
             if (i and 0xFFF == 0) checkCancelled()
             val c = all[i]
-            if (!tokens.all { c.searchKey.contains(it) || c.compactKey.contains(it) }) continue
+            if (!tokens.all { matches(c, it) }) continue
             val n = c.nameKey
             if (n.startsWith(first) || n.contains(" $first")) strong.add(c) else weak.add(c)
         }
         strong.addAll(weak)
         return strong
+    }
+
+    private fun matches(c: Channel, token: String): Boolean =
+        c.nameKey.contains(token) || c.groupKey.contains(token) ||
+            containsIgnoringSpaces(c.nameKey, token)
+
+    /** "spiderman" in "spider man": compares while skipping spaces, without copying. */
+    fun containsIgnoringSpaces(hay: String, needle: String): Boolean {
+        if (needle.isEmpty()) return true
+        val first = needle[0]
+        for (i in hay.indices) {
+            if (hay[i] != first) continue
+            var h = i
+            var n = 0
+            while (h < hay.length && n < needle.length) {
+                val c = hay[h]
+                if (c == ' ') {
+                    h++
+                    continue
+                }
+                if (c != needle[n]) break
+                h++
+                n++
+            }
+            if (n == needle.length) return true
+        }
+        return false
     }
 }

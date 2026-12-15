@@ -35,7 +35,7 @@
     <string name="recently_watched">Recently watched</string>
     <string name="rail_continue">Continue watching</string>
     <string name="rail_added">Recently added</string>
-    <string name="rail_latest">Latest releases</string>
+    <string name="rail_latest">Latest movies</string>
     <string name="rail_title">%1$s  (%2$d)</string>
     <string name="card_series">Series · %1$d ep.</string>
     <string name="hero_series">%1$d season(s) · %2$d episodes</string>
@@ -54,4 +54,10 @@
     <string name="seek_touch_badge">%1$s   →  %2$s</string>
     <string name="version_label">v%1$s</string>
     <string name="preview_loading">Loading preview…</string>
+    <string name="rail_watched">Watched</string>
+    <string name="progress_download">Downloading playlist from %1$s… %2$d MB</string>
+    <string name="progress_parse">Reading playlist… %1$,d entries</string>
+    <string name="error_memory">playlist too large for this device\'s memory</string>
+    <string name="crash_title">PrivateIpTv closed unexpectedly last time</string>
+    <string name="crash_message">Please send a photo of this screen so it can be fixed.\n\n%1$s</string>
 </resources>

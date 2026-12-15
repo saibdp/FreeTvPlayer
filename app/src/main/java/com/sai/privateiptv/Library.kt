@@ -1,7 +1,6 @@
 package com.sai.privateiptv
 
 import android.content.Context
-import java.io.File
 
 /** Stable per-entry key used for watch history and "recently added" tracking. */
 fun watchKey(url: String): String = Integer.toHexString(url.hashCode())
@@ -40,7 +39,7 @@ object VodLibrary {
         RegexOption.IGNORE_CASE,
     )
     private val YEAR = Regex("""\b(19[3-9]\d|20[0-4]\d)\b""")
-    private const val RAIL_LIMIT = 60
+    private const val RAIL_LIMIT = 30
 
     class EpisodeInfo(val series: String, val season: Int, val number: Int)
 
@@ -90,46 +89,58 @@ object VodLibrary {
         }
     }
 
-    /** Everything on the VOD home screen that only changes when the playlist reloads. */
+    /** What the VOD home screen needs from the playlist; rebuilt only when it reloads. */
     class Catalog(
-        val categoryRails: List<Rail>,
         val latest: Rail?,
-        val recentlyAdded: Rail?,
         val seriesByKey: Map<String, VodItem.Series>,
         val byKey: Map<String, Channel>,
         val movieCount: Int,
         val seriesCount: Int,
     )
 
-    fun buildCatalog(
-        vod: List<Channel>,
-        newKeys: List<String>,
-        latestTitle: String,
-        recentlyAddedTitle: String,
-    ): Catalog {
-        val all = collapse(vod)
-        val seriesByKey = all.filterIsInstance<VodItem.Series>().associateBy { seriesKey(it.title) }
+    /**
+     * One pass over the VOD entries (memory-light for very large playlists): an index for
+     * watch history, series with their episodes, and the newest movies by year, preferring
+     * entries the playlist itself tags as "Latest".
+     */
+    fun buildCatalog(vod: List<Channel>, latestTitle: String): Catalog {
         val byKey = HashMap<String, Channel>(vod.size * 2)
-        for (c in vod) byKey[watchKey(c.url)] = c
-
-        val categoryRails = vod.groupBy { it.group }
-            .map { (group, items) -> Rail(group, collapse(items)) }
-
-        // Newest release years first (from "(2024)"-style years in titles)
-        val latestItems = all.filter { it.year != null }
-            .sortedByDescending { it.year }
+        val episodes = HashMap<String, MutableList<Episode>>()
+        val names = HashMap<String, String>()
+        val tagged = ArrayList<Channel>()
+        val dated = ArrayList<Channel>()
+        var movieCount = 0
+        for (c in vod) {
+            byKey[watchKey(c.url)] = c
+            val info = episodeInfo(c.name)
+            if (info == null) {
+                movieCount++
+                if (yearOf(c.name) != null) {
+                    dated.add(c)
+                    if (c.group.contains("latest", ignoreCase = true)) tagged.add(c)
+                }
+            } else {
+                val key = seriesKey(info.series)
+                names.getOrPut(key) { info.series }
+                episodes.getOrPut(key) { ArrayList() }.add(Episode(c, info.season, info.number))
+            }
+        }
+        val seriesByKey = HashMap<String, VodItem.Series>(episodes.size * 2)
+        for ((key, eps) in episodes) {
+            seriesByKey[key] = VodItem.Series(
+                names.getValue(key),
+                eps.sortedWith(compareBy({ it.season }, { it.number })),
+            )
+        }
+        val latestItems = (tagged.ifEmpty { dated })
+            .sortedByDescending { yearOf(it.name) ?: 0 }
             .take(RAIL_LIMIT)
-
-        // Entries that appeared in the playlist recently, newest first
-        val added = collapse(newKeys.mapNotNull { byKey[it] }).take(RAIL_LIMIT)
-
+            .map { VodItem.Movie(it) }
         return Catalog(
-            categoryRails = categoryRails,
             latest = latestItems.takeIf { it.isNotEmpty() }?.let { Rail(latestTitle, it) },
-            recentlyAdded = added.takeIf { it.isNotEmpty() }?.let { Rail(recentlyAddedTitle, it) },
             seriesByKey = seriesByKey,
             byKey = byKey,
-            movieCount = all.count { it is VodItem.Movie },
+            movieCount = movieCount,
             seriesCount = seriesByKey.size,
         )
     }
@@ -177,51 +188,5 @@ class WatchHistory(context: Context) {
             p[1].toLongOrNull() ?: return null,
             p[2].toLongOrNull() ?: return null,
         )
-    }
-}
-
-/**
- * Tracks when each entry first appeared in a playlist, so the home screen can show
- * "Recently added". The very first load only records a baseline (nothing is "new" yet).
- */
-object NewItems {
-    private const val WINDOW_MS = 14L * 24 * 60 * 60 * 1000
-
-    fun update(dir: File, playlistUrl: String, keys: List<String>): List<String> {
-        val file = File(dir, "seen_${watchKey(playlistUrl)}.txt")
-        val now = System.currentTimeMillis()
-        val firstLoad = !file.exists()
-        val seen = LinkedHashMap<String, Long>()
-        var baseline = now
-        if (!firstLoad) {
-            file.forEachLine { line ->
-                val parts = line.split(' ')
-                if (parts.size == 2) {
-                    val t = parts[1].toLongOrNull()
-                    if (t != null) {
-                        if (parts[0] == "baseline") baseline = t else seen[parts[0]] = t
-                    }
-                }
-            }
-        }
-        var changed = firstLoad
-        for (k in keys) {
-            if (k !in seen) {
-                seen[k] = now
-                changed = true
-            }
-        }
-        if (changed) {
-            file.bufferedWriter().use { w ->
-                w.write("baseline $baseline\n")
-                for ((k, t) in seen) w.write("$k $t\n")
-            }
-        }
-        if (firstLoad) return emptyList()
-        val current = keys.toHashSet()
-        return seen.entries
-            .filter { it.value > baseline && now - it.value < WINDOW_MS && it.key in current }
-            .sortedByDescending { it.value }
-            .map { it.key }
     }
 }

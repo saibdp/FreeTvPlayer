@@ -57,8 +57,7 @@ import java.net.URL
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 12; Google TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+        private const val USER_AGENT = App.BROWSER_USER_AGENT
         /** Some IPTV servers only answer media-player user agents. */
         private const val PLAYER_USER_AGENT = "VLC/3.0.20 LibVLC/3.0.20"
         private const val PREFS = "settings"
@@ -179,6 +178,13 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        CrashLog.takeReport(this)?.let { report ->
+            AlertDialog.Builder(this)
+                .setTitle(R.string.crash_title)
+                .setMessage(getString(R.string.crash_message, report))
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+        }
 
         browseView = findViewById(R.id.browse)
         playlistButton = findViewById(R.id.playlistButton)
@@ -271,16 +277,14 @@ class MainActivity : AppCompatActivity() {
         setBaseStatus(getString(R.string.loading_from, label))
         playlistButton.text = getString(R.string.playlist_button, label)
         val latestTitle = getString(R.string.rail_latest)
-        val addedTitle = getString(R.string.rail_added)
         lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) { fetchChannels(url) }
-            val vod = result.channels.filter { it.kind == Kind.VOD }
-            val newKeys = withContext(Dispatchers.IO) {
-                runCatching { NewItems.update(filesDir, url, vod.map { watchKey(it.url) }) }
-                    .getOrDefault(emptyList())
-            }
+            val result = withContext(Dispatchers.IO) { fetchChannels(url, label) }
             val cat = withContext(Dispatchers.Default) {
-                VodLibrary.buildCatalog(vod, newKeys, latestTitle, addedTitle)
+                try {
+                    VodLibrary.buildCatalog(result.channels.filter { it.kind == Kind.VOD }, latestTitle)
+                } catch (e: OutOfMemoryError) {
+                    null // keep Live TV and search working even if the VOD screen can't be built
+                }
             }
             loading.visibility = View.GONE
             val channels = result.channels
@@ -298,7 +302,7 @@ class MainActivity : AppCompatActivity() {
             setBaseStatus(
                 getString(
                     if (result.fromCache) R.string.status_cached else R.string.status_live,
-                    label, liveChannels.size, cat.movieCount, cat.seriesCount,
+                    label, liveChannels.size, cat?.movieCount ?: 0, cat?.seriesCount ?: 0,
                 ),
             )
             focusSectionContent()
@@ -394,38 +398,62 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Downloads the playlist (trying a browser, then a media-player user agent);
-     * falls back to the last good copy of the same playlist if that fails.
+     * Downloads the playlist straight to a file (trying a browser, then a media-player user
+     * agent) and reads it line by line, so even a 50+ MB playlist never sits in memory as
+     * one piece of text. Falls back to the last good copy if the download fails.
      */
-    private fun fetchChannels(url: String): LoadResult {
+    private fun fetchChannels(url: String, label: String): LoadResult {
         val cache = File(filesDir, "playlist_${watchKey(url)}.m3u")
+        val fresh = File(filesDir, "playlist_${watchKey(url)}.download")
         var error: String? = null
         for (agent in listOf(USER_AGENT, PLAYER_USER_AGENT)) {
             try {
-                val text = download(url, agent)
-                val parsed = M3uParser.parse(text)
+                download(url, agent, fresh) { bytes ->
+                    showProgress(getString(R.string.progress_download, label, bytes / (1024 * 1024)))
+                }
+                val parsed = parseFile(fresh)
                 if (parsed.isNotEmpty()) {
-                    cache.writeText(text)
+                    cache.delete()
+                    if (!fresh.renameTo(cache)) fresh.copyTo(cache, overwrite = true)
                     return LoadResult(parsed, fromCache = false, error = null)
                 }
                 error = getString(R.string.error_not_playlist)
             } catch (e: HttpError) {
                 error = "HTTP ${e.code}"
+            } catch (e: OutOfMemoryError) {
+                error = getString(R.string.error_memory)
+                break // a second try would run out of memory the same way
             } catch (e: Exception) {
                 error = e.javaClass.simpleName
+            } finally {
+                fresh.delete()
             }
         }
         if (cache.exists()) {
-            val cached = M3uParser.parse(cache.readText())
-            if (cached.isNotEmpty()) return LoadResult(cached, fromCache = true, error = error)
+            try {
+                val cached = parseFile(cache)
+                if (cached.isNotEmpty()) return LoadResult(cached, fromCache = true, error = error)
+            } catch (e: OutOfMemoryError) {
+                error = getString(R.string.error_memory)
+            }
         }
         return LoadResult(emptyList(), fromCache = false, error = error)
     }
 
+    private fun parseFile(file: File): List<Channel> =
+        file.bufferedReader().useLines { lines ->
+            M3uParser.parse(lines) { count -> showProgress(getString(R.string.progress_parse, count)) }
+        }
+
+    /** Loading status from a background thread. */
+    private fun showProgress(text: String) {
+        runOnUiThread { if (!isSearching) statusText.text = text }
+    }
+
     private class HttpError(val code: Int) : Exception()
 
-    /** GET with manual redirects, so http <-> https hops are followed too. */
-    private fun download(startUrl: String, agent: String): String {
+    /** GET to a file, with manual redirects so http <-> https hops are followed too. */
+    private fun download(startUrl: String, agent: String, dest: File, onProgress: (Long) -> Unit) {
         var url = startUrl
         repeat(6) {
             val conn = URL(url).openConnection() as HttpURLConnection
@@ -441,7 +469,24 @@ class MainActivity : AppCompatActivity() {
                     return@repeat
                 }
                 if (code !in 200..299) throw HttpError(code)
-                return conn.inputStream.bufferedReader().use { it.readText() }
+                conn.inputStream.use { input ->
+                    dest.outputStream().buffered().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var total = 0L
+                        var reported = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            total += n
+                            if (total - reported >= 2L * 1024 * 1024) {
+                                reported = total
+                                onProgress(total)
+                            }
+                        }
+                    }
+                }
+                return
             } finally {
                 conn.disconnect()
             }
@@ -492,20 +537,23 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val entries = history.entries()
+        // Continue watching: stopped partway. Watched: finished or only briefly opened.
+        // Each title appears in one of the two, never both.
         val continueItems = ArrayList<VodItem>()
-        val recentItems = ArrayList<VodItem>()
+        val watchedItems = ArrayList<VodItem>()
         for (e in entries) {
             val ch = cat.byKey[e.key] ?: continue
             val card = VodItem.Movie(ch, VodLibrary.cardTitle(ch))
-            if (e.inProgress && continueItems.size < RECENT_LIMIT) continueItems.add(card)
-            if (recentItems.size < RECENT_LIMIT) recentItems.add(card)
+            if (e.inProgress) {
+                if (continueItems.size < RECENT_LIMIT) continueItems.add(card)
+            } else if (watchedItems.size < RECENT_LIMIT) {
+                watchedItems.add(card)
+            }
         }
         val rails = ArrayList<Rail>()
         if (continueItems.isNotEmpty()) rails.add(Rail(getString(R.string.rail_continue), continueItems))
-        if (recentItems.isNotEmpty()) rails.add(Rail(getString(R.string.recently_watched), recentItems))
-        cat.recentlyAdded?.let { rails.add(it) }
+        if (watchedItems.isNotEmpty()) rails.add(Rail(getString(R.string.rail_watched), watchedItems))
         cat.latest?.let { rails.add(it) }
-        rails.addAll(cat.categoryRails.filter { it.items.isNotEmpty() })
         railAdapter.submit(rails)
         railList.scrollToPosition(0)
         showHero(rails.firstOrNull()?.items?.firstOrNull())

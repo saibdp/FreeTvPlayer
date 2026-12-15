@@ -11,8 +11,8 @@ android {
         applicationId = "com.sai.privateiptv"
         minSdk = 21
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.10-prototype"
+        versionCode = 11
+        versionName = "0.11-prototype"
     }
 
     buildTypes {
@@ -43,4 +43,5 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("io.coil-kt:coil:2.7.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }
