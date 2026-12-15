@@ -128,7 +128,7 @@ class MainActivity : AppCompatActivity() {
     private var retriedAsHls = false
 
     private val groupAdapter = GroupAdapter(onSelected = ::onGroupSelected)
-    private val channelAdapter = ChannelAdapter(onClick = { playFrom(channelListItems(), it) })
+    private val channelAdapter: ChannelAdapter = ChannelAdapter(onClick = { playFrom(channelListItems(), it) })
     private val resultsAdapter = ChannelAdapter(onClick = ::onResultClicked)
     private val railAdapter = RailAdapter(
         progressOf = ::progressOf,
@@ -141,7 +141,7 @@ class MainActivity : AppCompatActivity() {
     private val currentIsVod get() = current?.kind == Kind.VOD
     private val isSearching get() = !searchBox.text.isNullOrBlank()
 
-    private fun channelListItems() = channelAdapter.items
+    private fun channelListItems(): List<Channel> = channelAdapter.items
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
