@@ -11,8 +11,8 @@ android {
         applicationId = "com.sai.freetv"
         minSdk = 21
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1-prototype"
+        versionCode = 2
+        versionName = "0.2-prototype"
     }
 
     buildTypes {

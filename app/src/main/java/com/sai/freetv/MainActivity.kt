@@ -4,13 +4,18 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.OptIn
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
@@ -37,11 +42,34 @@ import java.net.URL
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        const val PLAYLIST_URL =
+        const val DEFAULT_PLAYLIST_URL =
             "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 12; Google TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+        /** Some IPTV servers only answer media-player user agents. */
+        private const val PLAYER_USER_AGENT = "VLC/3.0.20 LibVLC/3.0.20"
+        private const val PREFS = "settings"
+        private const val KEY_PLAYLIST_URL = "playlist_url"
     }
+
+    private data class LoadResult(
+        val channels: List<Channel>,
+        val fromCache: Boolean,
+        val error: String?,
+    )
+
+    private val prefs by lazy { getSharedPreferences(PREFS, MODE_PRIVATE) }
+
+    /** The user's own playlist link (saved on this device only), or Free-TV by default. */
+    private val playlistUrl: String
+        get() = prefs.getString(KEY_PLAYLIST_URL, null) ?: DEFAULT_PLAYLIST_URL
+
+    /** Shows only the site name on screen, never the full link (it can contain a login). */
+    private val playlistLabel: String
+        get() = if (playlistUrl == DEFAULT_PLAYLIST_URL) "Free-TV"
+        else Uri.parse(playlistUrl).host ?: getString(R.string.custom_playlist)
+
+    private lateinit var playlistButton: TextView
 
     private lateinit var browseView: View
     private lateinit var groupList: RecyclerView
@@ -74,6 +102,8 @@ class MainActivity : AppCompatActivity() {
         playerView = findViewById(R.id.playerView)
         overlay = findViewById(R.id.overlay)
         loading = findViewById(R.id.loading)
+        playlistButton = findViewById(R.id.playlistButton)
+        playlistButton.setOnClickListener { showPlaylistDialog() }
 
         playerView.useController = false
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
@@ -94,13 +124,24 @@ class MainActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- playlist
 
     private fun loadPlaylist() {
+        val url = playlistUrl
+        val label = playlistLabel
         loading.visibility = View.VISIBLE
-        statusText.text = getString(R.string.loading)
+        statusText.text = getString(R.string.loading_from, label)
+        playlistButton.text = getString(R.string.playlist_button, label)
         lifecycleScope.launch {
-            val (channels, fromCache) = withContext(Dispatchers.IO) { fetchChannels() }
+            val result = withContext(Dispatchers.IO) { fetchChannels(url) }
             loading.visibility = View.GONE
+            val channels = result.channels
             if (channels.isEmpty()) {
-                statusText.text = getString(R.string.load_failed)
+                groups = emptyList()
+                groupAdapter.items = emptyList()
+                channelAdapter.items = emptyList()
+                statusText.text = getString(
+                    R.string.load_failed_from, label,
+                    result.error ?: getString(R.string.error_unknown),
+                )
+                playlistButton.requestFocus()
                 return@launch
             }
             val byGroup = channels.groupBy { it.group } // keeps playlist order
@@ -109,33 +150,104 @@ class MainActivity : AppCompatActivity() {
             groupAdapter.items = groups
             showGroup(0)
             statusText.text = getString(
-                if (fromCache) R.string.status_cached else R.string.status_live,
-                channels.size, byGroup.size,
+                if (result.fromCache) R.string.status_cached else R.string.status_live,
+                label, channels.size, byGroup.size,
             )
             groupList.post { groupList.getChildAt(0)?.requestFocus() }
         }
     }
 
-    /** Downloads the playlist; falls back to the last good copy if offline. */
-    private fun fetchChannels(): Pair<List<Channel>, Boolean> {
-        val cache = File(filesDir, "playlist.m3u8")
-        try {
-            val conn = URL(PLAYLIST_URL).openConnection() as HttpURLConnection
-            conn.connectTimeout = 15_000
-            conn.readTimeout = 30_000
-            conn.setRequestProperty("User-Agent", USER_AGENT)
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
-            val parsed = M3uParser.parse(text)
-            if (parsed.isNotEmpty()) {
-                cache.writeText(text)
-                return parsed to false
+    /**
+     * Downloads the playlist (trying a browser, then a media-player user agent);
+     * falls back to the last good copy of the same playlist if that fails.
+     */
+    private fun fetchChannels(url: String): LoadResult {
+        val cache = File(filesDir, "playlist_${Integer.toHexString(url.hashCode())}.m3u")
+        var error: String? = null
+        for (agent in listOf(USER_AGENT, PLAYER_USER_AGENT)) {
+            try {
+                val text = download(url, agent)
+                val parsed = M3uParser.parse(text)
+                if (parsed.isNotEmpty()) {
+                    cache.writeText(text)
+                    return LoadResult(parsed, fromCache = false, error = null)
+                }
+                error = getString(R.string.error_not_playlist)
+            } catch (e: HttpError) {
+                error = "HTTP ${e.code}"
+            } catch (e: Exception) {
+                error = e.javaClass.simpleName
             }
-        } catch (_: Exception) {
-            // fall through to cache
         }
-        return if (cache.exists()) M3uParser.parse(cache.readText()) to true
-        else emptyList<Channel>() to false
+        if (cache.exists()) {
+            val cached = M3uParser.parse(cache.readText())
+            if (cached.isNotEmpty()) return LoadResult(cached, fromCache = true, error = error)
+        }
+        return LoadResult(emptyList(), fromCache = false, error = error)
+    }
+
+    private class HttpError(val code: Int) : Exception()
+
+    /** GET with manual redirects, so http <-> https hops are followed too. */
+    private fun download(startUrl: String, agent: String): String {
+        var url = startUrl
+        repeat(6) {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            try {
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 15_000
+                conn.readTimeout = 60_000
+                conn.setRequestProperty("User-Agent", agent)
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location") ?: throw HttpError(code)
+                    url = URL(URL(url), location).toString()
+                    return@repeat
+                }
+                if (code !in 200..299) throw HttpError(code)
+                return conn.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                conn.disconnect()
+            }
+        }
+        throw HttpError(310) // too many redirects
+    }
+
+    private fun showPlaylistDialog() {
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            hint = getString(R.string.playlist_hint)
+            setText(prefs.getString(KEY_PLAYLIST_URL, null).orEmpty())
+        }
+        val box = FrameLayout(this).apply {
+            setPadding(pad, pad / 2, pad, 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.playlist_title)
+            .setMessage(R.string.playlist_message)
+            .setView(box)
+            .setPositiveButton(R.string.playlist_load) { _, _ ->
+                val url = input.text.toString().trim()
+                if (url.startsWith("http://", ignoreCase = true) ||
+                    url.startsWith("https://", ignoreCase = true)
+                ) {
+                    prefs.edit().putString(KEY_PLAYLIST_URL, url).apply()
+                    loadPlaylist()
+                } else {
+                    Toast.makeText(this, R.string.playlist_invalid, Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNeutralButton(R.string.playlist_use_default) { _, _ ->
+                prefs.edit().remove(KEY_PLAYLIST_URL).apply()
+                loadPlaylist()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        input.requestFocus()
     }
 
     private fun showGroup(index: Int) {
