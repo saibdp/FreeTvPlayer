@@ -53,4 +53,5 @@
     <string name="seek_time">%1$s  (was %2$s)</string>
     <string name="seek_touch_badge">%1$s   →  %2$s</string>
     <string name="version_label">v%1$s</string>
+    <string name="preview_loading">Loading preview…</string>
 </resources>

@@ -284,6 +284,53 @@
             android:textSize="32sp"
             android:textStyle="bold" />
 
+        <!-- Preview box: slides along this track to sit above the target point -->
+        <FrameLayout
+            android:id="@+id/previewTrack"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp">
+
+            <LinearLayout
+                android:id="@+id/previewColumn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center_horizontal"
+                android:orientation="vertical">
+
+                <FrameLayout
+                    android:id="@+id/previewBox"
+                    android:layout_width="288dp"
+                    android:layout_height="162dp"
+                    android:background="@drawable/preview_frame_bg"
+                    android:padding="2dp">
+
+                    <TextView
+                        android:id="@+id/previewStatus"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:gravity="center"
+                        android:padding="12dp"
+                        android:textColor="@color/text_dim"
+                        android:textSize="14sp" />
+
+                    <TextureView
+                        android:id="@+id/previewVideo"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:alpha="0" />
+                </FrameLayout>
+
+                <TextView
+                    android:id="@+id/previewTime"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:textColor="@color/text"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </FrameLayout>
 
         <TextView
             android:id="@+id/seekTitle"
