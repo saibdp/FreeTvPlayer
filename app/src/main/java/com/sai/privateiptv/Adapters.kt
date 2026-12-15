@@ -70,10 +70,16 @@ class ChannelAdapter(
 ) : RecyclerView.Adapter<ChannelAdapter.VH>() {
 
     var items: List<Channel> = emptyList()
-        set(value) {
-            field = value
-            notifyDataSetChanged()
-        }
+        private set
+
+    /** Search results mix Live TV and VOD, so each row then says which it is. */
+    private var showKind = false
+
+    fun submit(list: List<Channel>, showKind: Boolean = false) {
+        items = list
+        this.showKind = showKind
+        notifyDataSetChanged()
+    }
 
     class VH(v: View) : RecyclerView.ViewHolder(v) {
         val number: TextView = v.findViewById(R.id.channelNumber)
@@ -91,7 +97,14 @@ class ChannelAdapter(
         val ch = items[position]
         holder.number.text = (position + 1).toString()
         holder.name.text = ch.name
-        holder.tag.visibility = if (ch.isExternal) View.VISIBLE else View.GONE
+        val tag = when {
+            ch.isExternal -> holder.itemView.context.getString(R.string.external_tag)
+            showKind && ch.kind == Kind.VOD -> holder.itemView.context.getString(R.string.tag_vod)
+            showKind -> holder.itemView.context.getString(R.string.tag_live)
+            else -> null
+        }
+        holder.tag.text = tag
+        holder.tag.visibility = if (tag != null) View.VISIBLE else View.GONE
         holder.logo.load(ch.logo) {
             crossfade(true)
             placeholder(R.drawable.logo_placeholder)

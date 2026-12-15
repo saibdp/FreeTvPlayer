@@ -1,14 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">PrivateIpTv</string>
-    <string name="all_channels">All channels</string>
+    <string name="all_live">All live channels</string>
+    <string name="all_vod">All VOD</string>
+    <string name="tab_live">Live TV</string>
+    <string name="tab_vod">VOD</string>
+    <string name="tab_live_count">Live TV · %1$d</string>
+    <string name="tab_vod_count">VOD · %1$d</string>
+    <string name="tag_live">LIVE</string>
+    <string name="tag_vod">VOD</string>
+    <string name="search_hint">Search live TV and VOD…</string>
+    <string name="search_results">%1$d results for “%2$s”</string>
+    <string name="resuming">%1$s\nResuming at %2$s</string>
     <string name="loading_from">Loading playlist from %1$s…</string>
     <string name="load_failed_from">Could not load the playlist from %1$s (%2$s). Press Playlist to check the link.</string>
     <string name="error_unknown">unknown error</string>
     <string name="error_not_playlist">no channels found in the file</string>
-    <string name="status_live">%1$s · %2$d channels · %3$d groups</string>
-    <string name="status_cached">%1$s · %2$d channels · %3$d groups (offline copy)</string>
-    <string name="hint">OK: play  ·  ▲ from the top of the list: Playlist  ·  While watching: ▲ ▼ change channel, OK pause, Back return to list</string>
+    <string name="status_live">%1$s · %2$d live channels · %3$d VOD titles</string>
+    <string name="status_cached">%1$s · %2$d live channels · %3$d VOD titles (offline copy)</string>
+    <string name="hint">OK: play  ·  Live TV: ▲ ▼ change channel  ·  VOD: ◀ ▶ 10 s back / forward, OK pause, ▼ seek bar  ·  Back: return</string>
     <string name="custom_playlist">Your playlist</string>
     <string name="no_playlist">No playlist yet. Press Add playlist link to enter your link.</string>
     <string name="playlist_add">Add playlist link</string>
