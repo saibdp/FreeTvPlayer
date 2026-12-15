@@ -31,7 +31,7 @@
     <string name="cannot_play">Can\'t play %1$s\n(%2$s). Press ▲ ▼ for another channel or Back.</string>
     <string name="external_tag">opens app</string>
     <string name="no_app_for">No app installed that can open %1$s</string>
-    <string name="hint_vod">OK: play / episodes  ·  While watching: ◀ ▶ 10 s, OK pause, ▼ seek bar  ·  Back: return</string>
+    <string name="hint_vod">OK: play / episodes  ·  While watching: ◀ ▶ seek with preview (hold to go faster), OK pause, ▼ controls  ·  Back: return</string>
     <string name="recently_watched">Recently watched</string>
     <string name="rail_continue">Continue watching</string>
     <string name="rail_added">Recently added</string>
@@ -47,4 +47,10 @@
     <string name="hero_hint_continue">OK to continue · next up S%1$d E%2$d</string>
     <string name="empty_live">No live channels in this playlist.</string>
     <string name="empty_vod">No movies or series found in this playlist.</string>
+    <string name="seek_forward">⏩  +%1$s</string>
+    <string name="seek_back">⏪  −%1$s</string>
+    <string name="seek_seconds">%1$d s</string>
+    <string name="seek_time">%1$s  (was %2$s)</string>
+    <string name="preview_loading">Loading preview…</string>
+    <string name="preview_unavailable">Preview not available for this video</string>
 </resources>

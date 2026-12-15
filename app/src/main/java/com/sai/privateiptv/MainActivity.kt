@@ -3,6 +3,7 @@ package com.sai.privateiptv
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.text.Editable
@@ -106,6 +107,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlay: TextView
     private lateinit var loading: ProgressBar
 
+    // Seek preview (VOD)
+    private lateinit var seekOverlay: View
+    private lateinit var seekBadge: TextView
+    private lateinit var previewTrack: View
+    private lateinit var previewColumn: View
+    private lateinit var previewImage: ImageView
+    private lateinit var previewStatus: TextView
+    private lateinit var previewTime: TextView
+    private lateinit var seekTitle: TextView
+    private lateinit var seekBar: ProgressBar
+    private lateinit var seekTime: TextView
+    private lateinit var seekDuration: TextView
+    private lateinit var framePreview: FramePreview
+    private var scrubbing = false
+    private var scrubBase = 0L
+    private var scrubTarget = 0L
+    private var scrubWasPlaying = false
+    private val commitScrub = Runnable { finishScrub(commit = true) }
+
     // Playlist content
     private var allChannels: List<Channel> = emptyList()
     private var liveChannels: List<Channel> = emptyList()
@@ -126,6 +146,7 @@ class MainActivity : AppCompatActivity() {
     private var current: Channel? = null
     private var autoNext = false
     private var retriedAsHls = false
+    private var retriedVod = false
 
     private val groupAdapter = GroupAdapter(onSelected = ::onGroupSelected)
     private val channelAdapter: ChannelAdapter = ChannelAdapter(onClick = { playFrom(channelListItems(), it) })
@@ -168,6 +189,38 @@ class MainActivity : AppCompatActivity() {
         playerView = findViewById(R.id.playerView)
         overlay = findViewById(R.id.overlay)
         loading = findViewById(R.id.loading)
+        seekOverlay = findViewById(R.id.seekOverlay)
+        seekBadge = findViewById(R.id.seekBadge)
+        previewTrack = findViewById(R.id.previewTrack)
+        previewColumn = findViewById(R.id.previewColumn)
+        previewImage = findViewById(R.id.previewImage)
+        previewStatus = findViewById(R.id.previewStatus)
+        previewTime = findViewById(R.id.previewTime)
+        seekTitle = findViewById(R.id.seekTitle)
+        seekBar = findViewById(R.id.seekBar)
+        seekTime = findViewById(R.id.seekTime)
+        seekDuration = findViewById(R.id.seekDuration)
+
+        val density = resources.displayMetrics.density
+        framePreview = FramePreview(
+            scope = lifecycleScope,
+            headers = mapOf("User-Agent" to USER_AGENT),
+            maxWidth = (284 * density).toInt(),
+            maxHeight = (158 * density).toInt(),
+            listener = object : FramePreview.Listener {
+                override fun onFrame(positionMs: Long, frame: Bitmap) {
+                    if (!scrubbing) return
+                    previewImage.setImageBitmap(frame)
+                    previewStatus.text = ""
+                }
+
+                override fun onUnavailable() {
+                    if (!scrubbing) return
+                    previewImage.setImageDrawable(null)
+                    previewStatus.text = getString(R.string.preview_unavailable)
+                }
+            },
+        )
 
         playlistButton.setOnClickListener { showPlaylistDialog() }
         tabLive.setOnClickListener { selectSection(Kind.LIVE) }
@@ -632,10 +685,12 @@ class MainActivity : AppCompatActivity() {
             openExternally(ch)
             return
         }
+        cancelScrub()
         saveProgress() // when switching away from something else
         playingIndex = index
         current = ch
         retriedAsHls = false
+        retriedVod = false
         val p = player ?: buildPlayer().also {
             player = it
             playerView.player = it
@@ -702,6 +757,10 @@ class MainActivity : AppCompatActivity() {
             if (autoNext && next < playingList.size) play(next) else stopPlayback()
         }
 
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying) retriedVod = false // playing fine again: allow another retry later
+        }
+
         override fun onPlayerError(error: PlaybackException) {
             val p = player ?: return
             val ch = current ?: return
@@ -717,6 +776,12 @@ class MainActivity : AppCompatActivity() {
                     retriedAsHls = true
                     p.setMediaItem(mediaItemFor(ch, forceHls = true))
                     p.prepare()
+                }
+                // VOD dropped (e.g. provider closed the connection): retry once from the same spot
+                ch.kind == Kind.VOD && !retriedVod -> {
+                    retriedVod = true
+                    p.prepare()
+                    p.playWhenReady = true
                 }
                 else -> showOverlay(
                     getString(R.string.cannot_play, ch.name, error.errorCodeName),
@@ -742,6 +807,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopPlayback() {
         val wasVod = currentIsVod
+        cancelScrub()
         saveProgress()
         player?.stop()
         current = null
@@ -875,10 +941,15 @@ class MainActivity : AppCompatActivity() {
      */
     private fun handleVodKey(event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
+        if (scrubbing) return handleScrubKey(event)
         val controlsVisible = playerView.isControllerFullyVisible
         // Focus sits on the video itself rather than on a button inside the controls
         val onVideo = !controlsVisible || !isInsideControls(currentFocus)
         when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                if (down) scrubBy(event.keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, event.repeatCount)
+                return true
+            }
             KeyEvent.KEYCODE_BACK -> {
                 if (event.action == KeyEvent.ACTION_UP) {
                     if (controlsVisible) {
@@ -892,12 +963,7 @@ class MainActivity : AppCompatActivity() {
             }
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
                 if (!onVideo) return false // let the seek bar / buttons handle it
-                if (down) {
-                    val p = player
-                    if (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) p?.seekBack() else p?.seekForward()
-                    playerView.showController()
-                    playerView.requestFocus()
-                }
+                if (down) scrubBy(event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT, event.repeatCount)
                 return true
             }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
@@ -914,6 +980,110 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
+    // ---------------------------------------------------------------- seek preview (VOD)
+
+    /** While seeking: ◀ ▶ keep adding, OK jumps now, Back cancels, ▲ ▼ jump now. */
+    private fun handleScrubKey(event: KeyEvent): Boolean {
+        val down = event.action == KeyEvent.ACTION_DOWN
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_VOLUME_MUTE -> return false // volume still works while seeking
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                if (down) {
+                    val forward = event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                        event.keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+                    scrubBy(forward, event.repeatCount)
+                }
+            }
+            KeyEvent.KEYCODE_BACK -> if (event.action == KeyEvent.ACTION_UP) finishScrub(commit = false)
+            else -> if (down) finishScrub(commit = true)
+        }
+        return true
+    }
+
+    /**
+     * One press = 10 s. Holding speeds up: 30 s steps after ~1 s, 60 s steps after ~3 s.
+     * The video pauses on the current frame while the preview shows the target.
+     */
+    private fun scrubBy(forward: Boolean, repeatCount: Int) {
+        val p = player ?: return
+        val ch = current ?: return
+        val duration = p.duration
+        if (duration == C.TIME_UNSET || duration <= 0) {
+            // Length not known yet: plain 10 s jump
+            if (forward) p.seekForward() else p.seekBack()
+            return
+        }
+        if (!scrubbing) {
+            scrubbing = true
+            scrubBase = p.currentPosition
+            scrubTarget = scrubBase
+            scrubWasPlaying = p.playWhenReady
+            p.playWhenReady = false
+            playerView.hideController()
+            overlay.visibility = View.GONE
+            previewImage.setImageDrawable(null)
+            previewStatus.text = getString(
+                if (framePreview.isUnavailable(ch.url)) R.string.preview_unavailable
+                else R.string.preview_loading,
+            )
+            seekTitle.text = VodLibrary.cardTitle(ch)
+            seekOverlay.visibility = View.VISIBLE
+        }
+        val step = when {
+            repeatCount >= 30 -> 60_000L
+            repeatCount >= 10 -> 30_000L
+            else -> SEEK_STEP_MS
+        }
+        scrubTarget = (scrubTarget + if (forward) step else -step).coerceIn(0L, (duration - 1_000).coerceAtLeast(0L))
+        renderScrub(duration)
+        framePreview.request(ch.url, scrubTarget)
+        seekOverlay.removeCallbacks(commitScrub)
+        seekOverlay.postDelayed(commitScrub, 1_500)
+    }
+
+    private fun renderScrub(duration: Long) {
+        val delta = scrubTarget - scrubBase
+        val amount = kotlin.math.abs(delta)
+        val amountText = if (amount < 60_000) getString(R.string.seek_seconds, (amount / 1000).toInt())
+        else formatTime(amount)
+        seekBadge.text = getString(if (delta >= 0) R.string.seek_forward else R.string.seek_back, amountText)
+        val fraction = scrubTarget.toFloat() / duration
+        seekBar.progress = (fraction * 1000).toInt()
+        seekBar.secondaryProgress = (scrubBase * 1000 / duration).toInt()
+        seekTime.text = getString(R.string.seek_time, formatTime(scrubTarget), formatTime(scrubBase))
+        seekDuration.text = formatTime(duration)
+        previewTime.text = formatTime(scrubTarget)
+        // Slide the preview so it sits above the target point on the bar
+        previewTrack.post {
+            val room = (previewTrack.width - previewColumn.width).coerceAtLeast(0)
+            previewColumn.translationX = room * fraction
+        }
+    }
+
+    /** Leaves seek mode without jumping and without touching play/pause. */
+    private fun cancelScrub() {
+        if (!scrubbing) return
+        scrubbing = false
+        seekOverlay.removeCallbacks(commitScrub)
+        seekOverlay.visibility = View.GONE
+        framePreview.endSession()
+    }
+
+    /** Jump to the target (or go back to where it was) and close the preview connection. */
+    private fun finishScrub(commit: Boolean) {
+        if (!scrubbing) return
+        scrubbing = false
+        seekOverlay.removeCallbacks(commitScrub)
+        seekOverlay.visibility = View.GONE
+        framePreview.endSession()
+        val p = player ?: return
+        if (commit) p.seekTo(scrubTarget)
+        p.playWhenReady = scrubWasPlaying
+        playerView.requestFocus()
+    }
+
     private fun isInsideControls(view: View?): Boolean {
         var v: View? = view ?: return false
         if (v === playerView) return false
@@ -922,6 +1092,11 @@ class MainActivity : AppCompatActivity() {
             v = v.parent as? ViewGroup
         }
         return false
+    }
+
+    override fun onDestroy() {
+        framePreview.shutdown()
+        super.onDestroy()
     }
 
     override fun onStop() {
