@@ -6,6 +6,7 @@
     <color name="accent">#2F6BFF</color>
     <color name="row_selected">#1F2A3D</color>
     <color name="tab_active">#24365A</color>
+    <color name="progress">#E50914</color>
     <color name="row_text">#E8ECF2</color>
     <color name="row_text_dim">#A9B2C1</color>
 </resources>

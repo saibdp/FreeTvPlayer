@@ -16,9 +16,9 @@
     <string name="load_failed_from">Could not load the playlist from %1$s (%2$s). Press Playlist to check the link.</string>
     <string name="error_unknown">unknown error</string>
     <string name="error_not_playlist">no channels found in the file</string>
-    <string name="status_live">%1$s · %2$d live channels · %3$d VOD titles</string>
-    <string name="status_cached">%1$s · %2$d live channels · %3$d VOD titles (offline copy)</string>
-    <string name="hint">OK: play  ·  Live TV: ▲ ▼ change channel  ·  VOD: ◀ ▶ 10 s back / forward, OK pause, ▼ seek bar  ·  Back: return</string>
+    <string name="status_live">%1$s · %2$d live channels · %3$d movies · %4$d series</string>
+    <string name="status_cached">%1$s · %2$d live channels · %3$d movies · %4$d series (offline copy)</string>
+    <string name="hint">OK: play  ·  ▲ ▼ while watching: change channel  ·  Back: return</string>
     <string name="custom_playlist">Your playlist</string>
     <string name="no_playlist">No playlist yet. Press Add playlist link to enter your link.</string>
     <string name="playlist_add">Add playlist link</string>
@@ -31,4 +31,20 @@
     <string name="cannot_play">Can\'t play %1$s\n(%2$s). Press ▲ ▼ for another channel or Back.</string>
     <string name="external_tag">opens app</string>
     <string name="no_app_for">No app installed that can open %1$s</string>
+    <string name="hint_vod">OK: play / episodes  ·  While watching: ◀ ▶ 10 s, OK pause, ▼ seek bar  ·  Back: return</string>
+    <string name="recently_watched">Recently watched</string>
+    <string name="rail_continue">Continue watching</string>
+    <string name="rail_added">Recently added</string>
+    <string name="rail_latest">Latest releases</string>
+    <string name="rail_title">%1$s  (%2$d)</string>
+    <string name="card_series">Series · %1$d ep.</string>
+    <string name="hero_series">%1$d season(s) · %2$d episodes</string>
+    <string name="hero_resume">%1$s of %2$s watched</string>
+    <string name="hero_watched">Watched</string>
+    <string name="hero_hint_play">OK to play</string>
+    <string name="hero_hint_resume">OK to resume</string>
+    <string name="hero_hint_episodes">OK to choose an episode</string>
+    <string name="hero_hint_continue">OK to continue · next up S%1$d E%2$d</string>
+    <string name="empty_live">No live channels in this playlist.</string>
+    <string name="empty_vod">No movies or series found in this playlist.</string>
 </resources>

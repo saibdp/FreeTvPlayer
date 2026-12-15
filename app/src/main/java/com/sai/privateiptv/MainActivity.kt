@@ -16,6 +16,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -37,6 +38,7 @@ import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.SimpleItemAnimator
+import coil.load
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -56,10 +58,10 @@ class MainActivity : AppCompatActivity() {
         /** Some IPTV servers only answer media-player user agents. */
         private const val PLAYER_USER_AGENT = "VLC/3.0.20 LibVLC/3.0.20"
         private const val PREFS = "settings"
-        private const val RESUME_PREFS = "resume_positions"
         private const val KEY_PLAYLIST_URL = "playlist_url"
         private const val SEEK_STEP_MS = 10_000L
         private const val SEARCH_DEBOUNCE_MS = 150L
+        private const val RECENT_LIMIT = 40
     }
 
     private data class LoadResult(
@@ -69,7 +71,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val prefs by lazy { getSharedPreferences(PREFS, MODE_PRIVATE) }
-    private val resumePrefs by lazy { getSharedPreferences(RESUME_PREFS, MODE_PRIVATE) }
+    private val history by lazy { WatchHistory(this) }
 
     /**
      * The user's playlist link. It is entered in the app and saved only in this
@@ -87,16 +89,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabLive: TextView
     private lateinit var tabVod: TextView
     private lateinit var searchBox: EditText
+    private lateinit var statusText: TextView
+    private lateinit var hintText: TextView
+    private lateinit var emptyText: TextView
+    private lateinit var liveContainer: View
     private lateinit var groupList: RecyclerView
     private lateinit var channelList: RecyclerView
-    private lateinit var statusText: TextView
+    private lateinit var vodContainer: View
+    private lateinit var heroPoster: ImageView
+    private lateinit var heroTitle: TextView
+    private lateinit var heroMeta: TextView
+    private lateinit var heroHint: TextView
+    private lateinit var railList: RecyclerView
+    private lateinit var resultsList: RecyclerView
     private lateinit var playerView: PlayerView
     private lateinit var overlay: TextView
     private lateinit var loading: ProgressBar
 
     // Playlist content
     private var allChannels: List<Channel> = emptyList()
-    private var sections: Map<Kind, List<Group>> = emptyMap()
+    private var liveChannels: List<Channel> = emptyList()
+    private var liveByKey: Map<String, Channel> = emptyMap()
+    private var catalog: VodLibrary.Catalog? = null
     private var currentKind = Kind.LIVE
     private var groups: List<Group> = emptyList()
     private var baseStatus: CharSequence = ""
@@ -110,14 +124,24 @@ class MainActivity : AppCompatActivity() {
     private var playingList: List<Channel> = emptyList()
     private var playingIndex = -1
     private var current: Channel? = null
+    private var autoNext = false
     private var retriedAsHls = false
 
     private val groupAdapter = GroupAdapter(onSelected = ::onGroupSelected)
-    private val channelAdapter = ChannelAdapter(onClick = ::onChannelClicked)
+    private val channelAdapter = ChannelAdapter(onClick = { playFrom(channelListItems(), it) })
+    private val resultsAdapter = ChannelAdapter(onClick = ::onResultClicked)
+    private val railAdapter = RailAdapter(
+        progressOf = ::progressOf,
+        onFocused = ::showHero,
+        onClick = ::onVodItemClicked,
+    )
     private val hideOverlay = Runnable { overlay.visibility = View.GONE }
 
     private val isPlaying get() = playerView.visibility == View.VISIBLE
     private val currentIsVod get() = current?.kind == Kind.VOD
+    private val isSearching get() = !searchBox.text.isNullOrBlank()
+
+    private fun channelListItems() = channelAdapter.items
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -128,16 +152,26 @@ class MainActivity : AppCompatActivity() {
         tabLive = findViewById(R.id.tabLive)
         tabVod = findViewById(R.id.tabVod)
         searchBox = findViewById(R.id.searchBox)
+        statusText = findViewById(R.id.status)
+        hintText = findViewById(R.id.hint)
+        emptyText = findViewById(R.id.emptyText)
+        liveContainer = findViewById(R.id.liveContainer)
         groupList = findViewById(R.id.groupList)
         channelList = findViewById(R.id.channelList)
-        statusText = findViewById(R.id.status)
+        vodContainer = findViewById(R.id.vodContainer)
+        heroPoster = findViewById(R.id.heroPoster)
+        heroTitle = findViewById(R.id.heroTitle)
+        heroMeta = findViewById(R.id.heroMeta)
+        heroHint = findViewById(R.id.heroHint)
+        railList = findViewById(R.id.railList)
+        resultsList = findViewById(R.id.resultsList)
         playerView = findViewById(R.id.playerView)
         overlay = findViewById(R.id.overlay)
         loading = findViewById(R.id.loading)
 
         playlistButton.setOnClickListener { showPlaylistDialog() }
-        setUpTab(tabLive, Kind.LIVE)
-        setUpTab(tabVod, Kind.VOD)
+        tabLive.setOnClickListener { selectSection(Kind.LIVE) }
+        tabVod.setOnClickListener { selectSection(Kind.VOD) }
         setUpSearch()
 
         playerView.useController = false
@@ -148,6 +182,9 @@ class MainActivity : AppCompatActivity() {
 
         setUpList(groupList, groupAdapter)
         setUpList(channelList, channelAdapter)
+        setUpList(resultsList, resultsAdapter)
+        setUpList(railList, railAdapter)
+        railList.setItemViewCacheSize(4)
 
         loadPlaylist()
     }
@@ -165,7 +202,7 @@ class MainActivity : AppCompatActivity() {
         val url = playlistUrl
         if (url == null) {
             // First launch (or link cleared): nothing to load until the user adds a link
-            showContent(emptyList())
+            showContent(emptyList(), null)
             setBaseStatus(getString(R.string.no_playlist))
             playlistButton.text = getString(R.string.playlist_add)
             playlistButton.requestFocus()
@@ -176,11 +213,21 @@ class MainActivity : AppCompatActivity() {
         loading.visibility = View.VISIBLE
         setBaseStatus(getString(R.string.loading_from, label))
         playlistButton.text = getString(R.string.playlist_button, label)
+        val latestTitle = getString(R.string.rail_latest)
+        val addedTitle = getString(R.string.rail_added)
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) { fetchChannels(url) }
+            val vod = result.channels.filter { it.kind == Kind.VOD }
+            val newKeys = withContext(Dispatchers.IO) {
+                runCatching { NewItems.update(filesDir, url, vod.map { watchKey(it.url) }) }
+                    .getOrDefault(emptyList())
+            }
+            val cat = withContext(Dispatchers.Default) {
+                VodLibrary.buildCatalog(vod, newKeys, latestTitle, addedTitle)
+            }
             loading.visibility = View.GONE
             val channels = result.channels
-            showContent(channels)
+            showContent(channels, cat)
             if (channels.isEmpty()) {
                 setBaseStatus(
                     getString(
@@ -191,44 +238,26 @@ class MainActivity : AppCompatActivity() {
                 playlistButton.requestFocus()
                 return@launch
             }
-            val live = sections[Kind.LIVE]?.firstOrNull()?.channels?.size ?: 0
-            val vod = sections[Kind.VOD]?.firstOrNull()?.channels?.size ?: 0
             setBaseStatus(
                 getString(
                     if (result.fromCache) R.string.status_cached else R.string.status_live,
-                    label, live, vod,
+                    label, liveChannels.size, cat.movieCount, cat.seriesCount,
                 ),
             )
-            groupList.post { groupList.getChildAt(0)?.requestFocus() }
+            focusSectionContent()
         }
     }
 
-    /** Splits the playlist into Live TV and VOD, each with its own groups. */
-    private fun showContent(channels: List<Channel>) {
+    private fun showContent(channels: List<Channel>, cat: VodLibrary.Catalog?) {
         clearSearch()
         allChannels = channels
-        val (vod, live) = channels.partition { it.kind == Kind.VOD }
-        sections = mapOf(
-            Kind.LIVE to buildGroups(live, getString(R.string.all_live)),
-            Kind.VOD to buildGroups(vod, getString(R.string.all_vod)),
-        )
-        tabLive.text = getString(R.string.tab_live_count, live.size)
-        tabVod.text = getString(R.string.tab_vod_count, vod.size)
-        selectSection(if (live.isEmpty() && vod.isNotEmpty()) Kind.VOD else Kind.LIVE)
-    }
-
-    private fun buildGroups(list: List<Channel>, allLabel: String): List<Group> {
-        if (list.isEmpty()) return emptyList()
-        val byGroup = list.groupBy { it.group } // keeps playlist order
-        return listOf(Group(allLabel, list)) + byGroup.map { (name, items) -> Group(name, items) }
-    }
-
-    private fun setUpTab(tab: TextView, kind: Kind) {
-        tab.setOnClickListener { selectSection(kind) }
-        // TV remote: moving onto a tab switches to it, like the group rows
-        tab.setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus && currentKind != kind) selectSection(kind)
-        }
+        liveChannels = channels.filter { it.kind == Kind.LIVE }
+        liveByKey = liveChannels.associateBy { watchKey(it.url) }
+        catalog = cat
+        val vodTitles = (cat?.movieCount ?: 0) + (cat?.seriesCount ?: 0)
+        tabLive.text = getString(R.string.tab_live_count, liveChannels.size)
+        tabVod.text = getString(R.string.tab_vod_count, vodTitles)
+        selectSection(if (liveChannels.isEmpty() && vodTitles > 0) Kind.VOD else Kind.LIVE)
     }
 
     private fun selectSection(kind: Kind) {
@@ -236,9 +265,25 @@ class MainActivity : AppCompatActivity() {
         currentKind = kind
         tabLive.isActivated = kind == Kind.LIVE
         tabVod.isActivated = kind == Kind.VOD
-        groups = sections[kind].orEmpty()
-        groupAdapter.items = groups
-        displayGroup(0)
+        if (kind == Kind.LIVE) {
+            groups = buildLiveGroups()
+            groupAdapter.items = groups
+            displayGroup(0)
+        } else {
+            refreshVodHome()
+        }
+        updateVisibility()
+    }
+
+    /** "Recently watched" (if any), "All live channels", then the playlist's own groups. */
+    private fun buildLiveGroups(): List<Group> {
+        if (liveChannels.isEmpty()) return emptyList()
+        val recent = history.entries().mapNotNull { liveByKey[it.key] }.take(RECENT_LIMIT)
+        val result = ArrayList<Group>()
+        if (recent.isNotEmpty()) result.add(Group(getString(R.string.recently_watched), recent))
+        result.add(Group(getString(R.string.all_live), liveChannels))
+        liveChannels.groupBy { it.group }.forEach { (name, items) -> result.add(Group(name, items)) }
+        return result
     }
 
     private fun onGroupSelected(index: Int) {
@@ -251,9 +296,33 @@ class MainActivity : AppCompatActivity() {
         channelList.scrollToPosition(0)
     }
 
+    /** Shows the live lists, the VOD home or search results, whichever is current. */
+    private fun updateVisibility() {
+        val searching = isSearching
+        val live = !searching && currentKind == Kind.LIVE
+        val vod = !searching && currentKind == Kind.VOD
+        resultsList.visibility = if (searching) View.VISIBLE else View.GONE
+        liveContainer.visibility = if (live) View.VISIBLE else View.GONE
+        vodContainer.visibility = if (vod) View.VISIBLE else View.GONE
+        val empty = when {
+            searching -> null
+            live && liveChannels.isEmpty() && allChannels.isNotEmpty() -> getString(R.string.empty_live)
+            vod && railAdapter.rails.isEmpty() && allChannels.isNotEmpty() -> getString(R.string.empty_vod)
+            else -> null
+        }
+        emptyText.text = empty
+        emptyText.visibility = if (empty != null) View.VISIBLE else View.GONE
+        hintText.text = getString(if (currentKind == Kind.VOD) R.string.hint_vod else R.string.hint)
+    }
+
+    private fun focusSectionContent() {
+        if (currentKind == Kind.VOD) focusFirstCard()
+        else groupList.post { groupList.getChildAt(0)?.requestFocus() }
+    }
+
     private fun setBaseStatus(text: CharSequence) {
         baseStatus = text
-        statusText.text = text
+        if (!isSearching) statusText.text = text
     }
 
     /**
@@ -261,7 +330,7 @@ class MainActivity : AppCompatActivity() {
      * falls back to the last good copy of the same playlist if that fails.
      */
     private fun fetchChannels(url: String): LoadResult {
-        val cache = File(filesDir, "playlist_${Integer.toHexString(url.hashCode())}.m3u")
+        val cache = File(filesDir, "playlist_${watchKey(url)}.m3u")
         var error: String? = null
         for (agent in listOf(USER_AGENT, PLAYER_USER_AGENT)) {
             try {
@@ -345,6 +414,143 @@ class MainActivity : AppCompatActivity() {
         input.requestFocus()
     }
 
+    // ---------------------------------------------------------------- VOD home
+
+    /** Rebuilds the rows; "Continue watching" and "Recently watched" come from watch history. */
+    private fun refreshVodHome() {
+        val cat = catalog
+        if (cat == null) {
+            railAdapter.submit(emptyList())
+            return
+        }
+        val entries = history.entries()
+        val continueItems = ArrayList<VodItem>()
+        val recentItems = ArrayList<VodItem>()
+        for (e in entries) {
+            val ch = cat.byKey[e.key] ?: continue
+            val card = VodItem.Movie(ch, VodLibrary.cardTitle(ch))
+            if (e.inProgress && continueItems.size < RECENT_LIMIT) continueItems.add(card)
+            if (recentItems.size < RECENT_LIMIT) recentItems.add(card)
+        }
+        val rails = ArrayList<Rail>()
+        if (continueItems.isNotEmpty()) rails.add(Rail(getString(R.string.rail_continue), continueItems))
+        if (recentItems.isNotEmpty()) rails.add(Rail(getString(R.string.recently_watched), recentItems))
+        cat.recentlyAdded?.let { rails.add(it) }
+        cat.latest?.let { rails.add(it) }
+        rails.addAll(cat.categoryRails.filter { it.items.isNotEmpty() })
+        railAdapter.submit(rails)
+        railList.scrollToPosition(0)
+        showHero(rails.firstOrNull()?.items?.firstOrNull())
+    }
+
+    private fun focusFirstCard() {
+        railList.post {
+            val row = railList.findViewHolderForAdapterPosition(0) as? RailAdapter.VH ?: return@post
+            row.list.post { row.list.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus() }
+        }
+    }
+
+    /** Progress bar on a card: only for something partly watched. */
+    private fun progressOf(item: VodItem): Float? = when (item) {
+        is VodItem.Movie -> history.get(item.channel.url)?.takeIf { it.inProgress }?.progress
+        is VodItem.Series -> lastWatchedEpisode(item)?.second?.takeIf { it.inProgress }?.progress
+    }
+
+    private fun lastWatchedEpisode(series: VodItem.Series): Pair<Int, WatchHistory.Entry>? {
+        var best: Pair<Int, WatchHistory.Entry>? = null
+        series.episodes.forEachIndexed { i, ep ->
+            val e = history.get(ep.channel.url) ?: return@forEachIndexed
+            if (best == null || e.watchedAt > best!!.second.watchedAt) best = i to e
+        }
+        return best
+    }
+
+    /** Episode to offer next: the one in progress, else the one after the last finished. */
+    private fun nextEpisodeIndex(series: VodItem.Series): Int {
+        val (i, e) = lastWatchedEpisode(series) ?: return 0
+        return if (e.finished) (i + 1).coerceAtMost(series.episodes.lastIndex) else i
+    }
+
+    /** The info panel at the top of the VOD home, for the focused card. */
+    private fun showHero(item: VodItem?) {
+        if (item == null) {
+            heroTitle.text = ""
+            heroMeta.text = ""
+            heroHint.text = ""
+            heroPoster.setImageDrawable(null)
+            return
+        }
+        heroTitle.text = item.title
+        heroPoster.load(item.poster) { crossfade(true) }
+        val parts = ArrayList<String>()
+        when (item) {
+            is VodItem.Movie -> {
+                item.year?.let { parts.add(it.toString()) }
+                parts.add(item.group)
+                val e = history.get(item.channel.url)
+                when {
+                    e?.inProgress == true -> parts.add(
+                        getString(R.string.hero_resume, formatTime(e.position), formatTime(e.duration)),
+                    )
+                    e?.finished == true -> parts.add(getString(R.string.hero_watched))
+                }
+                heroHint.text = getString(
+                    if (e?.inProgress == true) R.string.hero_hint_resume else R.string.hero_hint_play,
+                )
+            }
+            is VodItem.Series -> {
+                item.year?.let { parts.add(it.toString()) }
+                parts.add(getString(R.string.hero_series, item.seasons, item.episodes.size))
+                parts.add(item.group)
+                val next = item.episodes[nextEpisodeIndex(item)]
+                heroHint.text = if (lastWatchedEpisode(item) != null) {
+                    getString(R.string.hero_hint_continue, next.season, next.number)
+                } else {
+                    getString(R.string.hero_hint_episodes)
+                }
+            }
+        }
+        heroMeta.text = parts.joinToString("  ·  ")
+    }
+
+    private fun onVodItemClicked(item: VodItem) {
+        when (item) {
+            is VodItem.Series -> showEpisodes(item)
+            is VodItem.Movie -> {
+                // An episode card (e.g. in Continue watching) plays within its series
+                val info = VodLibrary.episodeInfo(item.channel.name)
+                val series = info?.let { catalog?.seriesByKey?.get(VodLibrary.seriesKey(it.series)) }
+                val index = series?.episodes?.indexOfFirst { it.channel.url == item.channel.url } ?: -1
+                if (series != null && index >= 0) {
+                    playFrom(series.episodes.map { it.channel }, index, autoNext = true)
+                } else {
+                    playFrom(listOf(item.channel), 0)
+                }
+            }
+        }
+    }
+
+    private fun showEpisodes(series: VodItem.Series) {
+        val labels = series.episodes.map { ep ->
+            val e = history.get(ep.channel.url)
+            val state = when {
+                e == null -> ""
+                e.inProgress -> "   ▶ ${formatTime(e.position)}"
+                e.finished -> "   ✓"
+                else -> ""
+            }
+            "S%02d E%02d   %s%s".format(ep.season, ep.number, ep.channel.name, state)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(series.title)
+            .setSingleChoiceItems(labels.toTypedArray(), nextEpisodeIndex(series)) { dialog, which ->
+                dialog.dismiss()
+                playFrom(series.episodes.map { it.channel }, which, autoNext = true)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
     // ---------------------------------------------------------------- search
 
     private fun setUpSearch() {
@@ -358,12 +564,7 @@ class MainActivity : AppCompatActivity() {
         searchBox.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
                 hideKeyboard()
-                if (channelAdapter.itemCount > 0) {
-                    channelList.scrollToPosition(0)
-                    channelList.post {
-                        channelList.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
-                    }
-                }
+                if (resultsAdapter.itemCount > 0) focusRow(resultsList, 0)
                 true
             } else {
                 false
@@ -374,9 +575,9 @@ class MainActivity : AppCompatActivity() {
     /** Runs on every keystroke: debounced, off the UI thread, and cancelled when a newer key arrives. */
     private fun onQueryChanged(query: String) {
         searchJob?.cancel()
+        updateVisibility()
         if (query.isBlank()) {
             statusText.text = baseStatus
-            displayGroup(groupAdapter.selected)
             return
         }
         searchJob = lifecycleScope.launch {
@@ -385,9 +586,19 @@ class MainActivity : AppCompatActivity() {
             val results = withContext(Dispatchers.Default) {
                 SearchIndex.search(all, query) { ensureActive() }
             }
-            channelAdapter.submit(results, showKind = true)
-            channelList.scrollToPosition(0)
+            resultsAdapter.submit(results, showKind = true)
+            resultsList.scrollToPosition(0)
             statusText.text = getString(R.string.search_results, results.size, query.trim())
+        }
+    }
+
+    private fun onResultClicked(position: Int) {
+        val ch = resultsAdapter.items.getOrNull(position) ?: return
+        if (ch.kind == Kind.VOD) {
+            // Play a movie on its own, or an episode within its series
+            onVodItemClicked(VodItem.Movie(ch))
+        } else {
+            playFrom(resultsAdapter.items, position)
         }
     }
 
@@ -399,6 +610,7 @@ class MainActivity : AppCompatActivity() {
         searchBox.text.clear()
         suppressSearch = false
         statusText.text = baseStatus
+        updateVisibility()
     }
 
     private fun hideKeyboard() {
@@ -408,9 +620,10 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- playback
 
-    private fun onChannelClicked(position: Int) {
-        playingList = channelAdapter.items
-        play(position)
+    private fun playFrom(list: List<Channel>, index: Int, autoNext: Boolean = false) {
+        playingList = list
+        this.autoNext = autoNext
+        play(index)
     }
 
     private fun play(index: Int) {
@@ -419,7 +632,7 @@ class MainActivity : AppCompatActivity() {
             openExternally(ch)
             return
         }
-        saveResumePosition() // when switching away from a movie
+        saveProgress() // when switching away from something else
         playingIndex = index
         current = ch
         retriedAsHls = false
@@ -429,7 +642,10 @@ class MainActivity : AppCompatActivity() {
         }
         val item = mediaItemFor(ch, forceHls = false)
         val isVod = ch.kind == Kind.VOD
-        val resumeAt = if (isVod) resumePrefs.getLong(resumeKey(ch), 0L) else 0L
+        val previous = history.get(ch.url)
+        val resumeAt = if (isVod && previous?.inProgress == true) previous.position else 0L
+        // Mark as watched now, so it shows in "Recently watched" right away
+        history.record(ch.url, previous?.position ?: 0L, previous?.duration ?: 0L)
         if (resumeAt > 0) p.setMediaItem(item, resumeAt) else p.setMediaItem(item)
         p.prepare()
         p.playWhenReady = true
@@ -441,14 +657,14 @@ class MainActivity : AppCompatActivity() {
         playerView.visibility = View.VISIBLE
         playerView.requestFocus()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val title = if (isVod) VodLibrary.cardTitle(ch) else ch.name
         if (isVod) {
             playerView.showController()
             showOverlay(
-                if (resumeAt > 0) getString(R.string.resuming, ch.name, formatTime(resumeAt))
-                else ch.name,
+                if (resumeAt > 0) getString(R.string.resuming, title, formatTime(resumeAt)) else title,
             )
         } else {
-            showOverlay("${index + 1}  ${ch.name}\n${ch.group}")
+            showOverlay("${index + 1}  $title\n${ch.group}")
         }
     }
 
@@ -478,6 +694,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState != Player.STATE_ENDED || !currentIsVod) return
+            saveProgress()
+            // Series: roll on to the next episode; movies: back to the home screen
+            val next = playingIndex + 1
+            if (autoNext && next < playingList.size) play(next) else stopPlayback()
+        }
+
         override fun onPlayerError(error: PlaybackException) {
             val p = player ?: return
             val ch = current ?: return
@@ -517,7 +741,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopPlayback() {
-        saveResumePosition()
+        val wasVod = currentIsVod
+        saveProgress()
         player?.stop()
         current = null
         playerView.hideController()
@@ -526,28 +751,37 @@ class MainActivity : AppCompatActivity() {
         overlay.visibility = View.GONE
         browseView.visibility = View.VISIBLE
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        focusChannelRow()
+        restoreFocus(wasVod)
     }
 
-    // ---------------------------------------------------------------- resume (VOD)
+    /** Back on the browse screen: refresh progress / history and land somewhere sensible. */
+    private fun restoreFocus(wasVod: Boolean) {
+        when {
+            isSearching && resultsAdapter.items === playingList -> focusRow(resultsList, playingIndex)
+            isSearching -> focusRow(resultsList, 0)
+            currentKind == Kind.VOD -> {
+                refreshVodHome() // the title just watched is now first in Continue / Recently watched
+                focusFirstCard()
+            }
+            !wasVod && channelAdapter.items === playingList -> focusRow(channelList, playingIndex)
+        }
+    }
 
-    private fun resumeKey(ch: Channel) = Integer.toHexString(ch.url.hashCode())
+    private fun focusRow(list: RecyclerView, index: Int) {
+        val i = index.coerceAtLeast(0)
+        list.scrollToPosition(i)
+        list.post { list.findViewHolderForAdapterPosition(i)?.itemView?.requestFocus() }
+    }
 
-    /** Remembers where a movie was stopped; forgets it once (nearly) finished. */
-    private fun saveResumePosition() {
+    /** Remembers how far a movie / episode got (for Continue watching and resume). */
+    private fun saveProgress() {
         val ch = current ?: return
         val p = player ?: return
         if (ch.kind != Kind.VOD) return
         val duration = p.duration
         if (duration == C.TIME_UNSET || duration <= 0) return
-        val position = p.currentPosition
-        val edit = resumePrefs.edit()
-        if (position > 30_000 && position < duration - 60_000) {
-            edit.putLong(resumeKey(ch), position)
-        } else {
-            edit.remove(resumeKey(ch))
-        }
-        edit.apply()
+        val position = if (p.playbackState == Player.STATE_ENDED) duration else p.currentPosition
+        history.record(ch.url, position, duration)
     }
 
     private fun formatTime(ms: Long): String {
@@ -559,15 +793,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------------------------------------------------------------- misc UI
-
-    private fun focusChannelRow() {
-        if (playingList !== channelAdapter.items) return
-        val i = playingIndex.coerceAtLeast(0)
-        channelList.scrollToPosition(i)
-        channelList.post {
-            channelList.findViewHolderForAdapterPosition(i)?.itemView?.requestFocus()
-        }
-    }
 
     private fun openExternally(ch: Channel) {
         try {
@@ -590,6 +815,14 @@ class MainActivity : AppCompatActivity() {
         if (isPlaying) {
             val handled = if (currentIsVod) handleVodKey(event) else handleLiveKey(event)
             return handled || super.dispatchKeyEvent(event)
+        }
+        // Back while searching clears the search instead of leaving the app
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && isSearching) {
+            if (event.action == KeyEvent.ACTION_UP) {
+                clearSearch()
+                searchBox.requestFocus()
+            }
+            return true
         }
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
             // From the channel column, always go back to the *selected* group,
