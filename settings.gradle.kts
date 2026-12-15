@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "FreeTvPlayer"
+rootProject.name = "PrivateIpTv"
 include(":app")

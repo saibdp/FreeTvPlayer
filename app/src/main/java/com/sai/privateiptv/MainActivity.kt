@@ -1,4 +1,4 @@
-package com.sai.freetv
+package com.sai.privateiptv
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -42,8 +42,6 @@ import java.net.URL
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        const val DEFAULT_PLAYLIST_URL =
-            "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 12; Google TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
         /** Some IPTV servers only answer media-player user agents. */
@@ -60,14 +58,16 @@ class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences(PREFS, MODE_PRIVATE) }
 
-    /** The user's own playlist link (saved on this device only), or Free-TV by default. */
-    private val playlistUrl: String
-        get() = prefs.getString(KEY_PLAYLIST_URL, null) ?: DEFAULT_PLAYLIST_URL
+    /**
+     * The user's playlist link. It is entered in the app and saved only in this
+     * device's private app storage; it is never part of the source code or APK.
+     */
+    private val playlistUrl: String?
+        get() = prefs.getString(KEY_PLAYLIST_URL, null)?.takeIf { it.isNotBlank() }
 
-    /** Shows only the site name on screen, never the full link (it can contain a login). */
-    private val playlistLabel: String
-        get() = if (playlistUrl == DEFAULT_PLAYLIST_URL) "Free-TV"
-        else Uri.parse(playlistUrl).host ?: getString(R.string.custom_playlist)
+    /** Shows only the site name on screen, never the full link (it contains a login). */
+    private fun labelFor(url: String): String =
+        Uri.parse(url).host ?: getString(R.string.custom_playlist)
 
     private lateinit var playlistButton: TextView
 
@@ -125,7 +125,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadPlaylist() {
         val url = playlistUrl
-        val label = playlistLabel
+        if (url == null) {
+            // First launch (or link cleared): nothing to load until the user adds a link
+            groups = emptyList()
+            groupAdapter.items = emptyList()
+            channelAdapter.items = emptyList()
+            statusText.text = getString(R.string.no_playlist)
+            playlistButton.text = getString(R.string.playlist_add)
+            playlistButton.requestFocus()
+            showPlaylistDialog()
+            return
+        }
+        val label = labelFor(url)
         loading.visibility = View.VISIBLE
         statusText.text = getString(R.string.loading_from, label)
         playlistButton.text = getString(R.string.playlist_button, label)
@@ -240,10 +251,6 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     Toast.makeText(this, R.string.playlist_invalid, Toast.LENGTH_LONG).show()
                 }
-            }
-            .setNeutralButton(R.string.playlist_use_default) { _, _ ->
-                prefs.edit().remove(KEY_PLAYLIST_URL).apply()
-                loadPlaylist()
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()

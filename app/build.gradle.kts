@@ -4,15 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "com.sai.freetv"
+    namespace = "com.sai.privateiptv"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.sai.freetv"
+        applicationId = "com.sai.privateiptv"
         minSdk = 21
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2-prototype"
+        versionCode = 3
+        versionName = "0.3-prototype"
     }
 
     buildTypes {

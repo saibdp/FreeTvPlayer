@@ -1,4 +1,4 @@
-package com.sai.freetv
+package com.sai.privateiptv
 
 data class Channel(
     val name: String,

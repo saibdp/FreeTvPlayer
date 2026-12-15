@@ -1,4 +1,4 @@
-package com.sai.freetv
+package com.sai.privateiptv
 
 import android.view.LayoutInflater
 import android.view.View
