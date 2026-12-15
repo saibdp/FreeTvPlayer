@@ -257,7 +257,7 @@
         android:textSize="22sp"
         android:visibility="gone" />
 
-    <!-- Seek preview (VOD): badge, frame at the target time, progress bar, times -->
+    <!-- Seek overlay (VOD, remote): jump badge, progress bar, times; the video behind shows the target frame -->
     <LinearLayout
         android:id="@+id/seekOverlay"
         android:layout_width="match_parent"
@@ -284,54 +284,6 @@
             android:textSize="32sp"
             android:textStyle="bold" />
 
-        <!-- The preview slides along this track to sit above the target point -->
-        <FrameLayout
-            android:id="@+id/previewTrack"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="18dp">
-
-            <LinearLayout
-                android:id="@+id/previewColumn"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:gravity="center_horizontal"
-                android:orientation="vertical">
-
-                <FrameLayout
-                    android:id="@+id/previewBox"
-                    android:layout_width="288dp"
-                    android:layout_height="162dp"
-                    android:background="@drawable/preview_frame_bg"
-                    android:padding="2dp">
-
-                    <TextView
-                        android:id="@+id/previewStatus"
-                        android:layout_width="match_parent"
-                        android:layout_height="match_parent"
-                        android:gravity="center"
-                        android:padding="12dp"
-                        android:textColor="@color/text_dim"
-                        android:textSize="14sp" />
-
-                    <ImageView
-                        android:id="@+id/previewImage"
-                        android:layout_width="match_parent"
-                        android:layout_height="match_parent"
-                        android:importantForAccessibility="no"
-                        android:scaleType="fitCenter" />
-                </FrameLayout>
-
-                <TextView
-                    android:id="@+id/previewTime"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:textColor="@color/text"
-                    android:textSize="16sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-        </FrameLayout>
 
         <TextView
             android:id="@+id/seekTitle"
