@@ -299,6 +299,7 @@
                 android:orientation="vertical">
 
                 <FrameLayout
+                    android:id="@+id/previewBox"
                     android:layout_width="288dp"
                     android:layout_height="162dp"
                     android:background="@drawable/preview_frame_bg"
@@ -354,6 +355,7 @@
             android:secondaryProgressTint="#99FFFFFF" />
 
         <LinearLayout
+            android:id="@+id/seekTimes"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"

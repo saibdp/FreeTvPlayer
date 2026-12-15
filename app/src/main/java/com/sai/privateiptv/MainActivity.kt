@@ -36,6 +36,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.TimeBar
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.SimpleItemAnimator
@@ -119,11 +120,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var seekBar: ProgressBar
     private lateinit var seekTime: TextView
     private lateinit var seekDuration: TextView
+    private lateinit var seekTimes: View
+    private lateinit var previewBox: View
+    /** Touch / mouse seeking: compact preview above the player's own bar, badge top-left. */
+    private var touchSeek = false
     private lateinit var framePreview: FramePreview
     private var scrubbing = false
     private var scrubBase = 0L
     private var scrubTarget = 0L
     private var scrubWasPlaying = false
+    private var dragging = false // finger / mouse on the player's progress bar
     private val commitScrub = Runnable { finishScrub(commit = true) }
 
     // Playlist content
@@ -200,6 +206,8 @@ class MainActivity : AppCompatActivity() {
         seekBar = findViewById(R.id.seekBar)
         seekTime = findViewById(R.id.seekTime)
         seekDuration = findViewById(R.id.seekDuration)
+        seekTimes = findViewById(R.id.seekTimes)
+        previewBox = findViewById(R.id.previewBox)
 
         val density = resources.displayMetrics.density
         framePreview = FramePreview(
@@ -209,13 +217,13 @@ class MainActivity : AppCompatActivity() {
             maxHeight = (158 * density).toInt(),
             listener = object : FramePreview.Listener {
                 override fun onFrame(positionMs: Long, frame: Bitmap) {
-                    if (!scrubbing) return
+                    if (!scrubbing && !dragging) return
                     previewImage.setImageBitmap(frame)
                     previewStatus.text = ""
                 }
 
                 override fun onUnavailable() {
-                    if (!scrubbing) return
+                    if (!scrubbing && !dragging) return
                     previewImage.setImageDrawable(null)
                     previewStatus.text = getString(R.string.preview_unavailable)
                 }
@@ -232,6 +240,7 @@ class MainActivity : AppCompatActivity() {
         playerView.controllerShowTimeoutMs = 4_000
         playerView.setShowNextButton(false)
         playerView.setShowPreviousButton(false)
+        hookControllerSeeking()
 
         setUpList(groupList, groupAdapter)
         setUpList(channelList, channelAdapter)
@@ -373,9 +382,20 @@ class MainActivity : AppCompatActivity() {
         else groupList.post { groupList.getChildAt(0)?.requestFocus() }
     }
 
+    /** e.g. "v0.8-prototype", shown on the status line so it's clear which build is installed. */
+    private val versionLabel: String by lazy {
+        val name = try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (_: Exception) {
+            null
+        }
+        if (name != null) getString(R.string.version_label, name) else ""
+    }
+
     private fun setBaseStatus(text: CharSequence) {
-        baseStatus = text
-        if (!isSearching) statusText.text = text
+        baseStatus = if (versionLabel.isEmpty()) text else "$text  ·  $versionLabel"
+        if (!isSearching) statusText.text = baseStatus
     }
 
     /**
@@ -1009,7 +1029,7 @@ class MainActivity : AppCompatActivity() {
      * One press = 10 s. Holding speeds up: 30 s steps after ~1 s, 60 s steps after ~3 s.
      * The video pauses on the current frame while the preview shows the target.
      */
-    private fun scrubBy(forward: Boolean, repeatCount: Int) {
+    private fun scrubBy(forward: Boolean, repeatCount: Int, fromTouch: Boolean = false) {
         val p = player ?: return
         val ch = current ?: return
         val duration = p.duration
@@ -1019,20 +1039,19 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (!scrubbing) {
+            endDragPreview()
             scrubbing = true
             scrubBase = p.currentPosition
             scrubTarget = scrubBase
             scrubWasPlaying = p.playWhenReady
             p.playWhenReady = false
-            playerView.hideController()
-            overlay.visibility = View.GONE
-            previewImage.setImageDrawable(null)
-            previewStatus.text = getString(
-                if (framePreview.isUnavailable(ch.url)) R.string.preview_unavailable
-                else R.string.preview_loading,
-            )
-            seekTitle.text = VodLibrary.cardTitle(ch)
-            seekOverlay.visibility = View.VISIBLE
+            if (fromTouch) {
+                // Keep the player's buttons up so further taps keep adding
+                playerView.showController()
+            } else {
+                playerView.hideController()
+            }
+            showSeekOverlay(ch, withOwnBar = !fromTouch)
         }
         val step = when {
             repeatCount >= 30 -> 60_000L
@@ -1052,6 +1071,10 @@ class MainActivity : AppCompatActivity() {
         val amountText = if (amount < 60_000) getString(R.string.seek_seconds, (amount / 1000).toInt())
         else formatTime(amount)
         seekBadge.text = getString(if (delta >= 0) R.string.seek_forward else R.string.seek_back, amountText)
+        if (touchSeek) {
+            overlay.text = getString(R.string.seek_touch_badge, seekBadge.text, formatTime(scrubTarget))
+            overlay.visibility = View.VISIBLE
+        }
         val fraction = scrubTarget.toFloat() / duration
         seekBar.progress = (fraction * 1000).toInt()
         seekBar.secondaryProgress = (scrubBase * 1000 / duration).toInt()
@@ -1065,12 +1088,97 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showSeekOverlay(ch: Channel, withOwnBar: Boolean) {
+        touchSeek = !withOwnBar
+        overlay.removeCallbacks(hideOverlay)
+        overlay.visibility = View.GONE
+        val d = resources.displayMetrics.density
+        // Remote: big preview near the bottom with our own bar.
+        // Touch: small preview just above the player's bar, clear of its centre buttons.
+        previewBox.layoutParams = previewBox.layoutParams.apply {
+            width = ((if (touchSeek) 176 else 288) * d).toInt()
+            height = ((if (touchSeek) 99 else 162) * d).toInt()
+        }
+        seekBadge.visibility = if (touchSeek) View.GONE else View.VISIBLE
+        seekOverlay.setPadding(
+            seekOverlay.paddingLeft, seekOverlay.paddingTop, seekOverlay.paddingRight,
+            ((if (touchSeek) 72 else 36) * d).toInt(),
+        )
+        previewImage.setImageDrawable(null)
+        previewStatus.text = getString(
+            if (framePreview.isUnavailable(ch.url)) R.string.preview_unavailable
+            else R.string.preview_loading,
+        )
+        seekTitle.text = VodLibrary.cardTitle(ch)
+        // While dragging the player's own bar, its bar stays visible below, so ours is hidden
+        val barVisibility = if (withOwnBar) View.VISIBLE else View.GONE
+        seekTitle.visibility = barVisibility
+        seekBar.visibility = barVisibility
+        seekTimes.visibility = barVisibility
+        seekOverlay.visibility = View.VISIBLE
+    }
+
+    // ---- touch / mouse: the player's own ⟲ ⟳ buttons and progress bar
+
+    private fun controllerView(name: String): View? {
+        val id = resources.getIdentifier(name, "id", packageName)
+        return if (id != 0) playerView.findViewById(id) else null
+    }
+
+    /**
+     * Taps on the player's rewind / forward buttons go through the same preview seek as
+     * the remote's ◀ ▶, and dragging the player's progress bar shows a live preview frame.
+     */
+    private fun hookControllerSeeking() {
+        listOf("exo_ffwd" to true, "exo_ffwd_with_amount" to true, "exo_rew" to false, "exo_rew_with_amount" to false)
+            .forEach { (name, forward) ->
+                controllerView(name)?.setOnClickListener { scrubBy(forward, 0, fromTouch = true) }
+            }
+        (controllerView("exo_progress") as? TimeBar)?.addListener(object : TimeBar.OnScrubListener {
+            override fun onScrubStart(timeBar: TimeBar, position: Long) = startDragPreview(position)
+            override fun onScrubMove(timeBar: TimeBar, position: Long) = updateDragPreview(position)
+            override fun onScrubStop(timeBar: TimeBar, position: Long, canceled: Boolean) = endDragPreview()
+        })
+    }
+
+    private fun startDragPreview(position: Long) {
+        val p = player ?: return
+        val ch = current ?: return
+        if (ch.kind != Kind.VOD || scrubbing) return
+        dragging = true
+        scrubBase = p.currentPosition
+        showSeekOverlay(ch, withOwnBar = false)
+        updateDragPreview(position)
+    }
+
+    private fun updateDragPreview(position: Long) {
+        if (!dragging) return
+        val p = player ?: return
+        val ch = current ?: return
+        val duration = p.duration
+        if (duration == C.TIME_UNSET || duration <= 0) return
+        scrubTarget = position.coerceIn(0L, duration)
+        renderScrub(duration)
+        framePreview.request(ch.url, scrubTarget)
+    }
+
+    /** The player itself jumps when the finger lifts; just close the preview. */
+    private fun endDragPreview() {
+        if (!dragging) return
+        dragging = false
+        seekOverlay.visibility = View.GONE
+        overlay.visibility = View.GONE
+        framePreview.endSession()
+    }
+
     /** Leaves seek mode without jumping and without touching play/pause. */
     private fun cancelScrub() {
+        endDragPreview()
         if (!scrubbing) return
         scrubbing = false
         seekOverlay.removeCallbacks(commitScrub)
         seekOverlay.visibility = View.GONE
+        overlay.visibility = View.GONE
         framePreview.endSession()
     }
 
@@ -1080,6 +1188,7 @@ class MainActivity : AppCompatActivity() {
         scrubbing = false
         seekOverlay.removeCallbacks(commitScrub)
         seekOverlay.visibility = View.GONE
+        if (touchSeek) overlay.visibility = View.GONE
         framePreview.endSession()
         val p = player ?: return
         if (commit) p.seekTo(scrubTarget)
