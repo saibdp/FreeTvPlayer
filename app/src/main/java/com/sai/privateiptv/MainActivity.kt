@@ -66,13 +66,9 @@ class MainActivity : AppCompatActivity() {
         private const val SEARCH_DEBOUNCE_MS = 150L
         private const val PREVIEW_SEEK_INTERVAL_MS = 400L
         private const val RECENT_LIMIT = 40
+        /** The saved copy is refreshed in the background once it is older than this. */
+        private const val REFRESH_AFTER_MS = 24L * 60 * 60 * 1000
     }
-
-    private data class LoadResult(
-        val channels: List<Channel>,
-        val fromCache: Boolean,
-        val error: String?,
-    )
 
     private val prefs by lazy { getSharedPreferences(PREFS, MODE_PRIVATE) }
     private val history by lazy { WatchHistory(this) }
@@ -145,6 +141,10 @@ class MainActivity : AppCompatActivity() {
     private var currentKind = Kind.LIVE
     private var groups: List<Group> = emptyList()
     private var baseStatus: CharSequence = ""
+
+    // Background playlist update
+    private var refreshJob: Job? = null
+    private var refreshNote: String? = null
 
     // Search
     private var searchJob: Job? = null
@@ -261,7 +261,15 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- playlist
 
-    private fun loadPlaylist() {
+    /**
+     * Opens the playlist as fast as possible:
+     *  1. still in memory (the app was only in the background): instant;
+     *  2. the ready-to-use copy saved on this device: a few seconds, no download;
+     *  3. otherwise (first time, Refresh now, or the copy is damaged): download and save.
+     * A copy older than a day is refreshed in the background; the update is used the
+     * next time the app opens, so the screen never resets while browsing.
+     */
+    private fun loadPlaylist(forceRefresh: Boolean = false) {
         val url = playlistUrl
         if (url == null) {
             // First launch (or link cleared): nothing to load until the user adds a link
@@ -273,41 +281,132 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val label = labelFor(url)
-        loading.visibility = View.VISIBLE
-        setBaseStatus(getString(R.string.loading_from, label))
         playlistButton.text = getString(R.string.playlist_button, label)
-        val latestTitle = getString(R.string.rail_latest)
+        refreshJob?.cancel()
+        refreshNote = null
         lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) { fetchChannels(url, label) }
-            val cat = withContext(Dispatchers.Default) {
-                try {
-                    VodLibrary.buildCatalog(result.channels.filter { it.kind == Kind.VOD }, latestTitle)
-                } catch (e: OutOfMemoryError) {
-                    null // keep Live TV and search working even if the VOD screen can't be built
-                }
+            val inMemory = PlaylistStore.data?.takeIf { it.url == url && !forceRefresh }
+            if (inMemory != null) {
+                present(inMemory, label)
+                refreshInBackgroundIfOld(url, label, inMemory.savedAt)
+                return@launch
             }
-            loading.visibility = View.GONE
-            val channels = result.channels
-            showContent(channels, cat)
-            if (channels.isEmpty()) {
+            if (forceRefresh) releaseContent() // free memory before reading the new list
+            loading.visibility = View.VISIBLE
+            setBaseStatus(getString(R.string.loading_from, label))
+            var snap = if (forceRefresh) null else withContext(Dispatchers.IO) { readSnapshot(url) }
+            var error: String? = null
+            if (snap == null) {
+                error = withContext(Dispatchers.IO) { downloadAndSave(url, label, quiet = false) }
+                // After a failed download an older saved copy (if any) is still better than nothing
+                snap = withContext(Dispatchers.IO) { readSnapshot(url) }
+            }
+            if (snap == null) {
+                loading.visibility = View.GONE
+                showContent(emptyList(), null)
                 setBaseStatus(
-                    getString(
-                        R.string.load_failed_from, label,
-                        result.error ?: getString(R.string.error_unknown),
-                    ),
+                    getString(R.string.load_failed_from, label, error ?: getString(R.string.error_unknown)),
                 )
                 playlistButton.requestFocus()
                 return@launch
             }
-            setBaseStatus(
-                getString(
-                    if (result.fromCache) R.string.status_cached else R.string.status_live,
-                    label, liveChannels.size, cat?.movieCount ?: 0, cat?.seriesCount ?: 0,
-                ),
-            )
-            focusSectionContent()
+            if (error != null) refreshNote = getString(R.string.update_failed, error)
+            val data = PlaylistData(url, snap.channels, null, snap.savedAt)
+            PlaylistStore.data = data
+            present(data, label)
+            if (error == null) refreshInBackgroundIfOld(url, label, snap.savedAt)
         }
     }
+
+    /** Shows the lists right away; the VOD screen follows once it has been prepared. */
+    private suspend fun present(data: PlaylistData, label: String) {
+        loading.visibility = View.GONE
+        showContent(data.channels, data.catalog)
+        updateLoadedStatus(label, data)
+        focusSectionContent()
+        if (data.catalog != null) return
+        val latestTitle = getString(R.string.rail_latest)
+        val cat = withContext(Dispatchers.Default) {
+            try {
+                VodLibrary.buildCatalog(data.channels.filter { it.kind == Kind.VOD }, latestTitle)
+            } catch (e: OutOfMemoryError) {
+                null // Live TV and search keep working even if the VOD screen can't be built
+            }
+        }
+        data.catalog = cat
+        if (cat == null || allChannels !== data.channels) return
+        catalog = cat
+        tabVod.text = getString(R.string.tab_vod_count, cat.movieCount + cat.seriesCount)
+        if (currentKind == Kind.VOD) refreshVodHome()
+        updateVisibility()
+        updateLoadedStatus(label, data)
+    }
+
+    private fun updateLoadedStatus(label: String, data: PlaylistData) {
+        val cat = data.catalog
+        val counts = if (cat != null) {
+            getString(R.string.status_live, label, liveChannels.size, cat.movieCount, cat.seriesCount)
+        } else {
+            getString(R.string.status_live_only, label, liveChannels.size)
+        }
+        val age = getString(R.string.updated_ago, formatAge(System.currentTimeMillis() - data.savedAt))
+        setBaseStatus(listOfNotNull(counts, age, refreshNote).joinToString("  ·  "))
+    }
+
+    private fun formatAge(ms: Long): String {
+        val min = ms / 60_000
+        return when {
+            min < 1 -> getString(R.string.age_now)
+            min < 60 -> getString(R.string.age_min, min.toInt())
+            min < 48 * 60 -> getString(R.string.age_hours, (min / 60).toInt())
+            else -> getString(R.string.age_days, (min / (24 * 60)).toInt())
+        }
+    }
+
+    /** Daily update in the background, without touching what is on screen. */
+    private fun refreshInBackgroundIfOld(url: String, label: String, savedAt: Long) {
+        if (System.currentTimeMillis() - savedAt < REFRESH_AFTER_MS) return
+        if (refreshJob?.isActive == true) return
+        refreshJob = lifecycleScope.launch {
+            refreshNote = getString(R.string.updating_background)
+            PlaylistStore.data?.let { updateLoadedStatus(label, it) }
+            val error = withContext(Dispatchers.IO) { downloadAndSave(url, label, quiet = true) }
+            refreshNote = if (error == null) {
+                // The new copy is used on the next launch; this session keeps its lists
+                PlaylistStore.data = null
+                getString(R.string.update_ready)
+            } else {
+                getString(R.string.update_failed, error)
+            }
+            val shown = allChannels
+            if (shown.isNotEmpty()) {
+                updateLoadedStatus(label, PlaylistData(url, shown, catalog, savedAt))
+            }
+        }
+    }
+
+    /** Drops the current lists (before reading a new playlist), so two never sit in memory. */
+    private fun releaseContent() {
+        PlaylistStore.data = null
+        playingList = emptyList()
+        resultsAdapter.submit(emptyList())
+        showContent(emptyList(), null)
+        System.gc()
+    }
+
+    private fun snapshotFile(url: String) = File(filesDir, "playlist_${watchKey(url)}.snapshot")
+
+    /** v0.11 kept the raw playlist text; it is converted once and then removed. */
+    private fun legacyCopy(url: String) = File(filesDir, "playlist_${watchKey(url)}.m3u")
+
+    private fun readSnapshot(url: String): PlaylistSnapshot.Contents? =
+        try {
+            PlaylistSnapshot.read(snapshotFile(url)) { n ->
+                showProgress(getString(R.string.progress_open, n))
+            }
+        } catch (e: OutOfMemoryError) {
+            null
+        }
 
     private fun showContent(channels: List<Channel>, cat: VodLibrary.Catalog?) {
         clearSearch()
@@ -398,52 +497,61 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Downloads the playlist straight to a file (trying a browser, then a media-player user
-     * agent) and reads it line by line, so even a 50+ MB playlist never sits in memory as
-     * one piece of text. Falls back to the last good copy if the download fails.
+     * Downloads the playlist to a file (trying a browser, then a media-player user agent)
+     * and turns it, entry by entry, into the saved copy; the whole list is never in memory
+     * here. The previous copy is replaced only when this succeeds.
+     * Returns null on success, or a short reason.
      */
-    private fun fetchChannels(url: String, label: String): LoadResult {
-        val cache = File(filesDir, "playlist_${watchKey(url)}.m3u")
+    private fun downloadAndSave(url: String, label: String, quiet: Boolean): String? {
         val fresh = File(filesDir, "playlist_${watchKey(url)}.download")
         var error: String? = null
         for (agent in listOf(USER_AGENT, PLAYER_USER_AGENT)) {
             try {
                 download(url, agent, fresh) { bytes ->
-                    showProgress(getString(R.string.progress_download, label, bytes / (1024 * 1024)))
+                    if (!quiet) showProgress(getString(R.string.progress_download, label, bytes / (1024 * 1024)))
                 }
-                val parsed = parseFile(fresh)
-                if (parsed.isNotEmpty()) {
-                    cache.delete()
-                    if (!fresh.renameTo(cache)) fresh.copyTo(cache, overwrite = true)
-                    return LoadResult(parsed, fromCache = false, error = null)
+                if (saveFromM3u(fresh, url, quiet) > 0) {
+                    legacyCopy(url).delete()
+                    return null
                 }
                 error = getString(R.string.error_not_playlist)
             } catch (e: HttpError) {
                 error = "HTTP ${e.code}"
             } catch (e: OutOfMemoryError) {
                 error = getString(R.string.error_memory)
-                break // a second try would run out of memory the same way
+                break
             } catch (e: Exception) {
                 error = e.javaClass.simpleName
             } finally {
                 fresh.delete()
             }
         }
-        if (cache.exists()) {
+        // Offline on the first run of this version: reuse the playlist text v0.11 kept
+        val legacy = legacyCopy(url)
+        if (legacy.exists() && !snapshotFile(url).exists()) {
             try {
-                val cached = parseFile(cache)
-                if (cached.isNotEmpty()) return LoadResult(cached, fromCache = true, error = error)
-            } catch (e: OutOfMemoryError) {
-                error = getString(R.string.error_memory)
+                if (saveFromM3u(legacy, url, quiet) > 0) legacy.delete()
+            } catch (_: Exception) {
             }
         }
-        return LoadResult(emptyList(), fromCache = false, error = error)
+        return error
     }
 
-    private fun parseFile(file: File): List<Channel> =
-        file.bufferedReader().useLines { lines ->
-            M3uParser.parse(lines) { count -> showProgress(getString(R.string.progress_parse, count)) }
+    /** M3U text file -> saved copy, streaming. Returns the number of entries saved. */
+    private fun saveFromM3u(m3u: File, url: String, quiet: Boolean): Int {
+        PlaylistSnapshot.Writer(snapshotFile(url)).use { writer ->
+            m3u.bufferedReader().useLines { lines ->
+                M3uParser.forEachEntry(lines) { c ->
+                    writer.add(c)
+                    if (!quiet && writer.count % 5_000 == 0) {
+                        showProgress(getString(R.string.progress_parse, writer.count))
+                    }
+                }
+            }
+            if (writer.count > 0) writer.commit()
+            return writer.count
         }
+    }
 
     /** Loading status from a background thread. */
     private fun showProgress(text: String) {
@@ -517,12 +625,17 @@ class MainActivity : AppCompatActivity() {
                     url.startsWith("https://", ignoreCase = true)
                 ) {
                     prefs.edit().putString(KEY_PLAYLIST_URL, url).apply()
-                    loadPlaylist()
+                    loadPlaylist(forceRefresh = true)
                 } else {
                     Toast.makeText(this, R.string.playlist_invalid, Toast.LENGTH_LONG).show()
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
+            .apply {
+                if (playlistUrl != null) {
+                    setNeutralButton(R.string.playlist_refresh) { _, _ -> loadPlaylist(forceRefresh = true) }
+                }
+            }
             .show()
         input.requestFocus()
     }

@@ -32,6 +32,20 @@ sealed class VodItem {
 
 class Rail(val title: String, val items: List<VodItem>)
 
+/** A loaded playlist; the VOD catalog is filled in once it has been prepared. */
+class PlaylistData(
+    val url: String,
+    val channels: List<Channel>,
+    var catalog: VodLibrary.Catalog?,
+    val savedAt: Long,
+)
+
+/** Keeps the loaded playlist while the app process lives, so reopening the app is instant. */
+object PlaylistStore {
+    @Volatile
+    var data: PlaylistData? = null
+}
+
 object VodLibrary {
     /** "Show Name S01 E02", "Show.Name.S1E2", "Show - S01E02 - Title" */
     private val EPISODE = Regex(

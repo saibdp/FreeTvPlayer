@@ -60,4 +60,15 @@
     <string name="error_memory">playlist too large for this device\'s memory</string>
     <string name="crash_title">PrivateIpTv closed unexpectedly last time</string>
     <string name="crash_message">Please send a photo of this screen so it can be fixed.\n\n%1$s</string>
+    <string name="status_live_only">%1$s · %2$d live channels · preparing VOD…</string>
+    <string name="updated_ago">updated %1$s</string>
+    <string name="age_now">just now</string>
+    <string name="age_min">%1$d min ago</string>
+    <string name="age_hours">%1$d h ago</string>
+    <string name="age_days">%1$d days ago</string>
+    <string name="updating_background">updating in the background…</string>
+    <string name="update_ready">update ready, used next time the app opens</string>
+    <string name="update_failed">update failed (%1$s)</string>
+    <string name="progress_open">Opening saved playlist… %1$,d entries</string>
+    <string name="playlist_refresh">Refresh now</string>
 </resources>

@@ -16,12 +16,11 @@ class Channel(
     val kind: Kind,
     /** Normalized group text, shared by every entry of the same group. */
     val groupKey: String,
+    /** Normalized name for search (lowercase, no accents or punctuation). */
+    val nameKey: String = SearchIndex.normalize(name),
 ) {
     /** YouTube / Twitch pages are not media streams; they get handed to the matching app. */
     val isExternal: Boolean = EXTERNAL_HOSTS.any { url.contains(it, ignoreCase = true) }
-
-    /** Normalized name for search (lowercase, no accents or punctuation). */
-    val nameKey: String = SearchIndex.normalize(name)
 
     private companion object {
         val EXTERNAL_HOSTS = listOf("youtube.com", "youtu.be", "twitch.tv")
@@ -52,9 +51,19 @@ object M3uParser {
         RegexOption.IGNORE_CASE,
     )
 
-    /** [onProgress] is called every 5,000 entries with the count so far. */
+    /** All entries as a list. [onProgress] is called every 5,000 entries with the count so far. */
     fun parse(lines: Sequence<String>, onProgress: (Int) -> Unit = {}): List<Channel> {
         val result = ArrayList<Channel>()
+        forEachEntry(lines) { c ->
+            result.add(c)
+            if (result.size % 5_000 == 0) onProgress(result.size)
+        }
+        result.trimToSize()
+        return result
+    }
+
+    /** Hands over entries one at a time, so they can be saved without keeping them all. */
+    fun forEachEntry(lines: Sequence<String>, onEntry: (Channel) -> Unit) {
         // group-title -> (shared group string, shared normalized key)
         val groups = HashMap<String, Pair<String, String>>()
         var pendingInfo: String? = null
@@ -68,15 +77,10 @@ object M3uParser {
                     val info = pendingInfo
                     pendingInfo = null
                     // Skips placeholders such as "[NO PUBLIC STREAM]"
-                    if (info != null && line.contains("://")) {
-                        result.add(build(info, line, groups))
-                        if (result.size % 5_000 == 0) onProgress(result.size)
-                    }
+                    if (info != null && line.contains("://")) onEntry(build(info, line, groups))
                 }
             }
         }
-        result.trimToSize()
-        return result
     }
 
     fun parse(text: String): List<Channel> = parse(text.lineSequence())
