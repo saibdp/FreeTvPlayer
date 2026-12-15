@@ -962,7 +962,10 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                if (!onVideo) return false // let the seek bar / buttons handle it
+                // Always seek with the preview, also when the on-screen controls have focus
+                // (the player puts focus on its pause button / seek bar when they appear).
+                // Only the small option buttons (settings, subtitles...) keep ◀ ▶ for moving between them.
+                if (focusOnOptionButton()) return false
                 if (down) scrubBy(event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT, event.repeatCount)
                 return true
             }
@@ -1082,6 +1085,19 @@ class MainActivity : AppCompatActivity() {
         if (commit) p.seekTo(scrubTarget)
         p.playWhenReady = scrubWasPlaying
         playerView.requestFocus()
+    }
+
+    /** Settings / subtitles / audio / speed buttons in the player's bottom bar. */
+    private fun focusOnOptionButton(): Boolean {
+        val v = currentFocus ?: return false
+        if (!isInsideControls(v) || v.id == View.NO_ID) return false
+        val name = try {
+            resources.getResourceEntryName(v.id)
+        } catch (_: Exception) {
+            return false
+        }
+        return listOf("settings", "subtitle", "audio", "speed", "overflow", "fullscreen")
+            .any { name.contains(it) }
     }
 
     private fun isInsideControls(view: View?): Boolean {
