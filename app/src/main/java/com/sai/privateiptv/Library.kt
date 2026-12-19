@@ -5,7 +5,13 @@ import android.content.Context
 /** Stable per-entry key used for watch history and "recently added" tracking. */
 fun watchKey(url: String): String = Integer.toHexString(url.hashCode())
 
-class Episode(val channel: Channel, val season: Int, val number: Int)
+/**
+ * One episode. Daily shows named by date ("Show 2026 12 14") use the year as the season
+ * and month*100+day as the number, with [label] such as "14 Dec 2026".
+ */
+class Episode(val channel: Channel, val season: Int, val number: Int, val label: String? = null) {
+    val isDated: Boolean get() = label != null
+}
 
 /** What a poster card on the VOD home screen stands for: a movie, or a whole series. */
 sealed class VodItem {
@@ -21,6 +27,8 @@ sealed class VodItem {
     }
 
     class Series(override val title: String, val episodes: List<Episode>) : VodItem() {
+        /** Episodes listed more than once in the playlist are counted once. */
+        val episodeCount: Int = episodes.distinctBy { it.season.toLong() * 100_000 + it.number }.size
         override val poster: String? get() = episodes.firstNotNullOfOrNull { it.channel.logo }
         override val group: String get() = episodes.first().channel.group
         override val year: Int?
@@ -53,24 +61,47 @@ object VodLibrary {
         RegexOption.IGNORE_CASE,
     )
     private val YEAR = Regex("""\b(19[3-9]\d|20[0-4]\d)\b""")
+    /** Daily shows: "Seth Meyers 2026 12 14" */
+    private val DATED = Regex("""^(.*?)[\s._-]+((?:19|20)\d{2})[\s._-](\d{1,2})[\s._-](\d{1,2})\s*$""")
+    private val MONTHS = arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
     private const val RAIL_LIMIT = 30
 
-    class EpisodeInfo(val series: String, val season: Int, val number: Int)
+    class EpisodeInfo(val series: String, val season: Int, val number: Int, val label: String? = null)
 
     fun yearOf(name: String): Int? = YEAR.findAll(name).lastOrNull()?.value?.toInt()
 
     fun episodeInfo(name: String): EpisodeInfo? {
-        val m = EPISODE.find(name) ?: return null
-        val series = m.groupValues[1].trim().trimEnd('-', ':', '|', '.', '_', ' ')
-        if (series.isBlank()) return null
-        return EpisodeInfo(series, m.groupValues[2].toInt(), m.groupValues[3].toInt())
+        EPISODE.find(name)?.let { m ->
+            val series = m.groupValues[1].trim().trimEnd('-', ':', '|', '.', '_', ' ')
+            if (series.isNotBlank()) return EpisodeInfo(series, m.groupValues[2].toInt(), m.groupValues[3].toInt())
+        }
+        DATED.find(name)?.let { m ->
+            val series = m.groupValues[1].trim().trimEnd('-', ':', '|', '.', '_', ' ')
+            val year = m.groupValues[2].toInt()
+            val month = m.groupValues[3].toInt()
+            val day = m.groupValues[4].toInt()
+            if (series.isNotBlank() && month in 1..12 && day in 1..31) {
+                return EpisodeInfo(series, year, month * 100 + day, "$day ${MONTHS[month - 1]} $year")
+            }
+        }
+        return null
     }
+
+    private val EPISODE_PREFIX = Regex("""^.*?\bS\d{1,2}\s*[._-]?\s*E\d{1,4}\b""", RegexOption.IGNORE_CASE)
+
+    /** The episode's own title when the playlist has one ("Show S01E02 - Title" -> "Title"). */
+    fun episodeTitleText(ep: Episode): String? =
+        if (ep.isDated) null
+        else EPISODE_PREFIX.replaceFirst(ep.channel.name, "").trim(' ', '-', ':', '|', '.', '_').ifBlank { null }
+
+    /** "S1 E3", or "14 Dec 2026" for a daily show. */
+    fun episodeLabel(ep: Episode): String = ep.label ?: "S${ep.season} E${ep.number}"
 
     fun seriesKey(seriesName: String) = SearchIndex.normalize(seriesName)
 
     /** Card title for a single entry: "Show · S1 E2" for an episode, else its name. */
     fun cardTitle(c: Channel): String =
-        episodeInfo(c.name)?.let { "${it.series} · S${it.season} E${it.number}" } ?: c.name
+        episodeInfo(c.name)?.let { "${it.series} · ${it.label ?: "S${it.season} E${it.number}"}" } ?: c.name
 
     /** Turns VOD entries into cards, folding all episodes of a series into one card. */
     fun collapse(list: List<Channel>): List<VodItem> {
@@ -89,7 +120,7 @@ object VodLibrary {
                 names[key] = info.series
                 ArrayList()
             }
-            eps.add(Episode(c, info.season, info.number))
+            eps.add(Episode(c, info.season, info.number, info.label))
         }
         return slots.map { slot ->
             if (slot is String) {
@@ -106,6 +137,7 @@ object VodLibrary {
     /** What the VOD home screen needs from the playlist; rebuilt only when it reloads. */
     class Catalog(
         val latest: Rail?,
+        val latestSeries: Rail?,
         val seriesByKey: Map<String, VodItem.Series>,
         val byKey: Map<String, Channel>,
         val movieCount: Int,
@@ -117,12 +149,13 @@ object VodLibrary {
      * watch history, series with their episodes, and the newest movies by year, preferring
      * entries the playlist itself tags as "Latest".
      */
-    fun buildCatalog(vod: List<Channel>, latestTitle: String): Catalog {
+    fun buildCatalog(vod: List<Channel>, latestTitle: String, latestSeriesTitle: String): Catalog {
         val byKey = HashMap<String, Channel>(vod.size * 2)
         val episodes = HashMap<String, MutableList<Episode>>()
         val names = HashMap<String, String>()
         val tagged = ArrayList<Channel>()
         val dated = ArrayList<Channel>()
+        val taggedSeries = LinkedHashSet<String>() // series keys in playlist order
         var movieCount = 0
         for (c in vod) {
             byKey[watchKey(c.url)] = c
@@ -136,7 +169,8 @@ object VodLibrary {
             } else {
                 val key = seriesKey(info.series)
                 names.getOrPut(key) { info.series }
-                episodes.getOrPut(key) { ArrayList() }.add(Episode(c, info.season, info.number))
+                if (c.group.contains("latest", ignoreCase = true)) taggedSeries.add(key)
+                episodes.getOrPut(key) { ArrayList() }.add(Episode(c, info.season, info.number, info.label))
             }
         }
         val seriesByKey = HashMap<String, VodItem.Series>(episodes.size * 2)
@@ -146,12 +180,19 @@ object VodLibrary {
                 eps.sortedWith(compareBy({ it.season }, { it.number })),
             )
         }
-        val latestItems = (tagged.ifEmpty { dated })
-            .sortedByDescending { yearOf(it.name) ?: 0 }
+        // The provider lists its "Latest" entries newest first, so its order is kept.
+        // Each title is listed once per genre; show it once.
+        val latestItems = (if (tagged.isNotEmpty()) tagged else dated.sortedByDescending { yearOf(it.name) ?: 0 })
+            .distinctBy { it.nameKey }
             .take(RAIL_LIMIT)
             .map { VodItem.Movie(it) }
+        // Series the playlist tags as latest (e.g. "TV Latest Releases"), in its order
+        val latestSeries = taggedSeries.mapNotNull { seriesByKey[it] }
+            .ifEmpty { seriesByKey.values.filter { it.year != null }.sortedByDescending { it.year ?: 0 } }
+            .take(RAIL_LIMIT)
         return Catalog(
             latest = latestItems.takeIf { it.isNotEmpty() }?.let { Rail(latestTitle, it) },
+            latestSeries = latestSeries.takeIf { it.isNotEmpty() }?.let { Rail(latestSeriesTitle, it) },
             seriesByKey = seriesByKey,
             byKey = byKey,
             movieCount = movieCount,

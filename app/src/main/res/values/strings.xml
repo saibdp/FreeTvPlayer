@@ -43,7 +43,7 @@
     <string name="hero_watched">Watched</string>
     <string name="hero_hint_play">OK to play</string>
     <string name="hero_hint_resume">OK to resume</string>
-    <string name="hero_hint_episodes">OK to choose an episode</string>
+    <string name="hero_hint_episodes">OK to open</string>
     <string name="hero_hint_continue">OK to continue · next up S%1$d E%2$d</string>
     <string name="empty_live">No live channels in this playlist.</string>
     <string name="empty_vod">No movies or series found in this playlist.</string>
@@ -71,4 +71,21 @@
     <string name="update_failed">update failed (%1$s)</string>
     <string name="progress_open">Opening saved playlist… %1$,d entries</string>
     <string name="playlist_refresh">Refresh now</string>
+    <string name="series_hint">OK: play  ·  ▼ seasons and episodes  ·  Back: return</string>
+    <string name="season_n">Season %1$d</string>
+    <string name="series_seasons">%1$d seasons</string>
+    <string name="series_one_season">1 season</string>
+    <string name="series_episodes_n">%1$d episodes</string>
+    <string name="play_resume">▶  Resume  %1$s</string>
+    <string name="play_episode">▶  Play  %1$s</string>
+    <string name="play_again">↺  Watch again  %1$s</string>
+    <string name="min_left">%1$d min left</string>
+    <string name="minutes">%1$d min</string>
+    <string name="episode_n">Episode %1$d</string>
+    <string name="ep_watched">Watched ✓</string>
+    <string name="card_next">Next: %1$s</string>
+    <string name="card_series_eps">Series · %1$d episodes</string>
+    <string name="tag_series">SERIES</string>
+    <string name="rail_latest_series">Latest series</string>
+    <string name="hero_hint_next">OK to open · next up %1$s</string>
 </resources>

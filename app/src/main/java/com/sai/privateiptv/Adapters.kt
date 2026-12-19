@@ -67,6 +67,10 @@ class GroupAdapter(
 /** Right column: channels in the selected group. Clicking (OK on the remote) plays. */
 class ChannelAdapter(
     private val onClick: (Int) -> Unit,
+    /** Row title (search shows a series' name instead of one episode's). */
+    private val titleOf: (Channel) -> String = { it.name },
+    /** Optional tag override, e.g. "SERIES". */
+    private val tagOf: ((Channel) -> String?)? = null,
 ) : RecyclerView.Adapter<ChannelAdapter.VH>() {
 
     var items: List<Channel> = emptyList()
@@ -96,8 +100,8 @@ class ChannelAdapter(
     override fun onBindViewHolder(holder: VH, position: Int) {
         val ch = items[position]
         holder.number.text = (position + 1).toString()
-        holder.name.text = ch.name
-        val tag = when {
+        holder.name.text = titleOf(ch)
+        val tag = tagOf?.invoke(ch) ?: when {
             ch.isExternal -> holder.itemView.context.getString(R.string.external_tag)
             showKind && ch.kind == Kind.VOD -> holder.itemView.context.getString(R.string.tag_vod)
             showKind -> holder.itemView.context.getString(R.string.tag_live)

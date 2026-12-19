@@ -9,4 +9,5 @@
     <color name="progress">#E50914</color>
     <color name="row_text">#E8ECF2</color>
     <color name="row_text_dim">#A9B2C1</color>
+    <color name="play_button_text">#FF0B0F17</color>
 </resources>

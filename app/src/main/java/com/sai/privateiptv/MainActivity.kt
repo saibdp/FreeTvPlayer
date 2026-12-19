@@ -103,6 +103,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var railList: RecyclerView
     private lateinit var resultsList: RecyclerView
     private lateinit var playerView: PlayerView
+
+    // Series page
+    private lateinit var seriesContainer: View
+    private lateinit var seriesPoster: ImageView
+    private lateinit var seriesTitle: TextView
+    private lateinit var seriesMeta: TextView
+    private lateinit var seriesPlay: TextView
+    private lateinit var seriesPlayDetail: TextView
+    private lateinit var seasonList: RecyclerView
+    private lateinit var episodeList: RecyclerView
+    private var openSeries: VodItem.Series? = null
+    private var openEpisodes: List<Episode> = emptyList()
+    private var openSeasons: List<Int> = emptyList()
+    private var seriesReturnFocus: View? = null
+    private var watchedFromSeriesPage = false
     private lateinit var overlay: TextView
     private lateinit var loading: ProgressBar
 
@@ -161,12 +176,20 @@ class MainActivity : AppCompatActivity() {
 
     private val groupAdapter = GroupAdapter(onSelected = ::onGroupSelected)
     private val channelAdapter: ChannelAdapter = ChannelAdapter(onClick = { playFrom(channelListItems(), it) })
-    private val resultsAdapter = ChannelAdapter(onClick = ::onResultClicked)
+    private val resultsAdapter = ChannelAdapter(
+        onClick = ::onResultClicked,
+        // A series appears once in search, under its own name
+        titleOf = { ch -> seriesNameOf(ch) ?: ch.name },
+        tagOf = { ch -> if (seriesNameOf(ch) != null) getString(R.string.tag_series) else null },
+    )
     private val railAdapter = RailAdapter(
         progressOf = ::progressOf,
+        subtitleOf = ::subtitleOf,
         onFocused = ::showHero,
         onClick = ::onVodItemClicked,
     )
+    private val seasonAdapter = SeasonAdapter(onSelected = ::showSeason)
+    private val episodeAdapter = EpisodeAdapter(describe = ::describeEpisode, onClick = ::onEpisodeClicked)
     private val hideOverlay = Runnable { overlay.visibility = View.GONE }
 
     private val isPlaying get() = playerView.visibility == View.VISIBLE
@@ -205,6 +228,15 @@ class MainActivity : AppCompatActivity() {
         railList = findViewById(R.id.railList)
         resultsList = findViewById(R.id.resultsList)
         playerView = findViewById(R.id.playerView)
+        seriesContainer = findViewById(R.id.seriesContainer)
+        seriesPoster = findViewById(R.id.seriesPoster)
+        seriesTitle = findViewById(R.id.seriesTitle)
+        seriesMeta = findViewById(R.id.seriesMeta)
+        seriesPlay = findViewById(R.id.seriesPlay)
+        seriesPlayDetail = findViewById(R.id.seriesPlayDetail)
+        seasonList = findViewById(R.id.seasonList)
+        episodeList = findViewById(R.id.episodeList)
+        seriesPlay.setOnClickListener { playSeriesEpisode(nextIndex(openEpisodes)) }
         overlay = findViewById(R.id.overlay)
         loading = findViewById(R.id.loading)
         seekOverlay = findViewById(R.id.seekOverlay)
@@ -247,6 +279,10 @@ class MainActivity : AppCompatActivity() {
         setUpList(channelList, channelAdapter)
         setUpList(resultsList, resultsAdapter)
         setUpList(railList, railAdapter)
+        setUpList(episodeList, episodeAdapter)
+        seasonList.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+        seasonList.adapter = seasonAdapter
+        (seasonList.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
         railList.setItemViewCacheSize(4)
 
         loadPlaylist()
@@ -326,9 +362,10 @@ class MainActivity : AppCompatActivity() {
         focusSectionContent()
         if (data.catalog != null) return
         val latestTitle = getString(R.string.rail_latest)
+        val latestSeriesTitle = getString(R.string.rail_latest_series)
         val cat = withContext(Dispatchers.Default) {
             try {
-                VodLibrary.buildCatalog(data.channels.filter { it.kind == Kind.VOD }, latestTitle)
+                VodLibrary.buildCatalog(data.channels.filter { it.kind == Kind.VOD }, latestTitle, latestSeriesTitle)
             } catch (e: OutOfMemoryError) {
                 null // Live TV and search keep working even if the VOD screen can't be built
             }
@@ -650,23 +687,35 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val entries = history.entries()
-        // Continue watching: stopped partway. Watched: finished or only briefly opened.
-        // Each title appears in one of the two, never both.
+        // Continue watching: a movie stopped partway, or a series with an episode in progress
+        // or a next episode after the last one finished (one card per series).
+        // Watched: the rest. A title is never in both.
         val continueItems = ArrayList<VodItem>()
         val watchedItems = ArrayList<VodItem>()
+        val seen = HashSet<String>()
         for (e in entries) {
+            if (continueItems.size >= RECENT_LIMIT && watchedItems.size >= RECENT_LIMIT) break
             val ch = cat.byKey[e.key] ?: continue
-            val card = VodItem.Movie(ch, VodLibrary.cardTitle(ch))
-            if (e.inProgress) {
-                if (continueItems.size < RECENT_LIMIT) continueItems.add(card)
-            } else if (watchedItems.size < RECENT_LIMIT) {
-                watchedItems.add(card)
+            val info = VodLibrary.episodeInfo(ch.name)
+            if (info != null) {
+                val key = VodLibrary.seriesKey(info.series)
+                if (!seen.add("s:$key")) continue
+                val series = cat.seriesByKey[key] ?: continue
+                val eps = episodesOf(series)
+                val (i, last) = lastWatched(eps) ?: continue
+                val goesOn = !last.finished || i < eps.lastIndex
+                (if (goesOn) continueItems else watchedItems).let { if (it.size < RECENT_LIMIT) it.add(series) }
+            } else {
+                if (!seen.add("m:${ch.nameKey}")) continue
+                (if (e.inProgress) continueItems else watchedItems)
+                    .let { if (it.size < RECENT_LIMIT) it.add(VodItem.Movie(ch)) }
             }
         }
         val rails = ArrayList<Rail>()
         if (continueItems.isNotEmpty()) rails.add(Rail(getString(R.string.rail_continue), continueItems))
         if (watchedItems.isNotEmpty()) rails.add(Rail(getString(R.string.rail_watched), watchedItems))
         cat.latest?.let { rails.add(it) }
+        cat.latestSeries?.let { rails.add(it) }
         railAdapter.submit(rails)
         railList.scrollToPosition(0)
         showHero(rails.firstOrNull()?.items?.firstOrNull())
@@ -682,23 +731,79 @@ class MainActivity : AppCompatActivity() {
     /** Progress bar on a card: only for something partly watched. */
     private fun progressOf(item: VodItem): Float? = when (item) {
         is VodItem.Movie -> history.get(item.channel.url)?.takeIf { it.inProgress }?.progress
-        is VodItem.Series -> lastWatchedEpisode(item)?.second?.takeIf { it.inProgress }?.progress
+        is VodItem.Series -> lastWatched(episodesOf(item))?.second?.takeIf { it.inProgress }?.progress
     }
 
-    private fun lastWatchedEpisode(series: VodItem.Series): Pair<Int, WatchHistory.Entry>? {
+    /** The line under a card's title. */
+    private fun subtitleOf(item: VodItem): String = when (item) {
+        is VodItem.Movie -> {
+            val e = history.get(item.channel.url)
+            if (e?.inProgress == true) minutesLeft(e) else item.year?.toString() ?: genres(item.group)
+        }
+        is VodItem.Series -> {
+            val eps = episodesOf(item)
+            val last = lastWatched(eps)
+            when {
+                last == null -> getString(R.string.card_series_eps, eps.size)
+                !last.second.finished ->
+                    listOf(VodLibrary.episodeLabel(eps[last.first]), minutesLeft(last.second)).joinToString(" · ")
+                last.first < eps.lastIndex -> getString(R.string.card_next, VodLibrary.episodeLabel(eps[last.first + 1]))
+                else -> getString(R.string.ep_watched)
+            }
+        }
+    }
+
+    private fun minutesLeft(e: WatchHistory.Entry): String =
+        getString(R.string.min_left, ((e.duration - e.position) / 60_000).coerceAtLeast(1).toInt())
+
+    /** "Action, Drama" from "Action;Drama;TV Drama;Latest Movies". */
+    private fun genres(group: String): String =
+        group.split(';').map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("TV ") && !it.contains("latest", ignoreCase = true) }
+            .distinct().joinToString(", ")
+
+    /** The playlist lists each episode once per genre: keep one, preferring a copy that was watched. */
+    private fun episodesOf(series: VodItem.Series): List<Episode> {
+        val byNumber = LinkedHashMap<Long, Episode>()
+        for (ep in series.episodes) {
+            val k = ep.season.toLong() * 100_000 + ep.number
+            val kept = byNumber[k]
+            if (kept == null || (history.get(kept.channel.url) == null && history.get(ep.channel.url) != null)) {
+                byNumber[k] = ep
+            }
+        }
+        return ArrayList(byNumber.values)
+    }
+
+    /** Position (in [eps]) and history of the most recently watched episode. */
+    private fun lastWatched(eps: List<Episode>): Pair<Int, WatchHistory.Entry>? {
         var best: Pair<Int, WatchHistory.Entry>? = null
-        series.episodes.forEachIndexed { i, ep ->
+        eps.forEachIndexed { i, ep ->
             val e = history.get(ep.channel.url) ?: return@forEachIndexed
-            if (best == null || e.watchedAt > best!!.second.watchedAt) best = i to e
+            val b = best
+            if (b == null || e.watchedAt > b.second.watchedAt) best = i to e
         }
         return best
     }
 
-    /** Episode to offer next: the one in progress, else the one after the last finished. */
-    private fun nextEpisodeIndex(series: VodItem.Series): Int {
-        val (i, e) = lastWatchedEpisode(series) ?: return 0
-        return if (e.finished) (i + 1).coerceAtMost(series.episodes.lastIndex) else i
+    /** Episode to offer: the one in progress, else the one after the last finished, else the first. */
+    private fun nextIndex(eps: List<Episode>): Int {
+        val (i, e) = lastWatched(eps) ?: return 0
+        return when {
+            !e.finished -> i
+            i < eps.lastIndex -> i + 1
+            else -> 0
+        }
     }
+
+    private fun seriesOf(ch: Channel): VodItem.Series? =
+        VodLibrary.episodeInfo(ch.name)?.let { catalog?.seriesByKey?.get(VodLibrary.seriesKey(it.series)) }
+
+    private fun seriesNameOf(ch: Channel): String? =
+        if (ch.kind == Kind.VOD) VodLibrary.episodeInfo(ch.name)?.series else null
+
+    private fun seasonLabel(season: Int): String =
+        if (season >= 1900) season.toString() else getString(R.string.season_n, season)
 
     /** The info panel at the top of the VOD home, for the focused card. */
     private fun showHero(item: VodItem?) {
@@ -715,7 +820,7 @@ class MainActivity : AppCompatActivity() {
         when (item) {
             is VodItem.Movie -> {
                 item.year?.let { parts.add(it.toString()) }
-                parts.add(item.group)
+                genres(item.group).takeIf { it.isNotEmpty() }?.let { parts.add(it) }
                 val e = history.get(item.channel.url)
                 when {
                     e?.inProgress == true -> parts.add(
@@ -728,12 +833,13 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             is VodItem.Series -> {
+                val eps = episodesOf(item)
                 item.year?.let { parts.add(it.toString()) }
-                parts.add(getString(R.string.hero_series, item.seasons, item.episodes.size))
-                parts.add(item.group)
-                val next = item.episodes[nextEpisodeIndex(item)]
-                heroHint.text = if (lastWatchedEpisode(item) != null) {
-                    getString(R.string.hero_hint_continue, next.season, next.number)
+                parts.add(seasonsText(eps.map { it.season }.distinct().size))
+                parts.add(getString(R.string.series_episodes_n, eps.size))
+                genres(item.group).takeIf { it.isNotEmpty() }?.let { parts.add(it) }
+                heroHint.text = if (lastWatched(eps) != null) {
+                    getString(R.string.hero_hint_next, VodLibrary.episodeLabel(eps[nextIndex(eps)]))
                 } else {
                     getString(R.string.hero_hint_episodes)
                 }
@@ -742,42 +848,129 @@ class MainActivity : AppCompatActivity() {
         heroMeta.text = parts.joinToString("  ·  ")
     }
 
+    private fun seasonsText(n: Int): String =
+        if (n == 1) getString(R.string.series_one_season) else getString(R.string.series_seasons, n)
+
     private fun onVodItemClicked(item: VodItem) {
         when (item) {
-            is VodItem.Series -> showEpisodes(item)
+            is VodItem.Series -> openSeriesPage(item)
             is VodItem.Movie -> {
-                // An episode card (e.g. in Continue watching) plays within its series
-                val info = VodLibrary.episodeInfo(item.channel.name)
-                val series = info?.let { catalog?.seriesByKey?.get(VodLibrary.seriesKey(it.series)) }
-                val index = series?.episodes?.indexOfFirst { it.channel.url == item.channel.url } ?: -1
-                if (series != null && index >= 0) {
-                    playFrom(series.episodes.map { it.channel }, index, autoNext = true)
-                } else {
-                    playFrom(listOf(item.channel), 0)
-                }
+                // An episode (from history or search) opens its series page
+                val series = seriesOf(item.channel)
+                if (series != null) openSeriesPage(series) else playFrom(listOf(item.channel), 0)
             }
         }
     }
 
-    private fun showEpisodes(series: VodItem.Series) {
-        val labels = series.episodes.map { ep ->
-            val e = history.get(ep.channel.url)
-            val state = when {
-                e == null -> ""
-                e.inProgress -> "   ▶ ${formatTime(e.position)}"
-                e.finished -> "   ✓"
-                else -> ""
-            }
-            "S%02d E%02d   %s%s".format(ep.season, ep.number, ep.channel.name, state)
+    // ---------------------------------------------------------------- series page
+
+    private val isSeriesOpen get() = seriesContainer.visibility == View.VISIBLE
+
+    private fun openSeriesPage(series: VodItem.Series) {
+        if (!isSeriesOpen) {
+            seriesReturnFocus = currentFocus
+            watchedFromSeriesPage = false
         }
-        AlertDialog.Builder(this)
-            .setTitle(series.title)
-            .setSingleChoiceItems(labels.toTypedArray(), nextEpisodeIndex(series)) { dialog, which ->
-                dialog.dismiss()
-                playFrom(series.episodes.map { it.channel }, which, autoNext = true)
+        openSeries = series
+        hideKeyboard()
+        seriesContainer.visibility = View.VISIBLE
+        browseView.visibility = View.GONE
+        bindSeriesPage(focusEpisode = null)
+        seriesPlay.requestFocus()
+    }
+
+    /** Fills the page from watch history; [focusEpisode] opens that episode's season and focuses its row. */
+    private fun bindSeriesPage(focusEpisode: Episode?) {
+        val series = openSeries ?: return
+        val eps = episodesOf(series)
+        openEpisodes = eps
+        openSeasons = eps.map { it.season }.distinct().sorted()
+        seriesTitle.text = series.title
+        seriesPoster.load(series.poster) { crossfade(true) }
+        seriesMeta.text = listOfNotNull(
+            series.year?.toString(),
+            seasonsText(openSeasons.size),
+            getString(R.string.series_episodes_n, eps.size),
+            genres(series.group).ifEmpty { null },
+        ).joinToString("  ·  ")
+
+        val next = eps.getOrNull(nextIndex(eps))
+        val last = lastWatched(eps)
+        if (next != null) {
+            val label = VodLibrary.episodeLabel(next)
+            val e = history.get(next.channel.url)
+            seriesPlay.text = when {
+                e?.inProgress == true -> getString(R.string.play_resume, label)
+                last != null && last.second.finished && last.first == eps.lastIndex ->
+                    getString(R.string.play_again, label)
+                else -> getString(R.string.play_episode, label)
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            seriesPlayDetail.text = if (e?.inProgress == true) minutesLeft(e) else ""
+        }
+        val seasonOf = (focusEpisode ?: next)?.season
+        val seasonIndex = openSeasons.indexOf(seasonOf).coerceAtLeast(0)
+        seasonAdapter.submit(openSeasons.map { seasonLabel(it) }, seasonIndex)
+        seasonList.scrollToPosition(seasonIndex)
+        showSeason(seasonIndex)
+        if (focusEpisode != null) {
+            val row = episodeAdapter.items.indexOfFirst {
+                it.season == focusEpisode.season && it.number == focusEpisode.number
+            }
+            if (row >= 0) focusRow(episodeList, row)
+        }
+    }
+
+    private fun showSeason(index: Int) {
+        val season = openSeasons.getOrNull(index) ?: return
+        episodeAdapter.submit(openEpisodes.filter { it.season == season })
+        episodeList.scrollToPosition(0)
+    }
+
+    private fun describeEpisode(ep: Episode): EpisodeAdapter.Row {
+        val e = history.get(ep.channel.url)
+        val runtime = ep.channel.durationSec.takeIf { it > 0 }
+            ?.let { getString(R.string.minutes, (it / 60).coerceAtLeast(1)) }
+        val number = ep.label?.substringBeforeLast(' ') ?: ep.number.toString() // "14 Dec" / "3"
+        val title = ep.label ?: VodLibrary.episodeTitleText(ep) ?: getString(R.string.episode_n, ep.number)
+        val detail = when {
+            e?.inProgress == true -> minutesLeft(e)
+            e?.finished == true -> listOfNotNull(getString(R.string.ep_watched), runtime).joinToString("  ·  ")
+            else -> runtime.orEmpty()
+        }
+        val progress = when {
+            e?.inProgress == true -> e.progress
+            e?.finished == true -> 1f
+            else -> null
+        }
+        return EpisodeAdapter.Row(number, title, detail, progress, e?.finished == true)
+    }
+
+    private fun onEpisodeClicked(position: Int) {
+        val ep = episodeAdapter.items.getOrNull(position) ?: return
+        playSeriesEpisode(openEpisodes.indexOf(ep))
+    }
+
+    /** Plays within the series, rolling on to the next episode when one ends. */
+    private fun playSeriesEpisode(index: Int) {
+        if (index !in openEpisodes.indices) return
+        watchedFromSeriesPage = true
+        playFrom(openEpisodes.map { it.channel }, index, autoNext = true)
+    }
+
+    private fun closeSeriesPage() {
+        seriesContainer.visibility = View.GONE
+        browseView.visibility = View.VISIBLE
+        openSeries = null
+        val back = seriesReturnFocus
+        seriesReturnFocus = null
+        if (watchedFromSeriesPage && currentKind == Kind.VOD && !isSearching) {
+            refreshVodHome() // the series now leads Continue watching
+            focusFirstCard()
+        } else if (back != null && back.isAttachedToWindow) {
+            back.requestFocus()
+        } else {
+            focusSectionContent()
+        }
     }
 
     // ---------------------------------------------------------------- search
@@ -813,7 +1006,7 @@ class MainActivity : AppCompatActivity() {
             delay(SEARCH_DEBOUNCE_MS)
             val all = allChannels
             val results = withContext(Dispatchers.Default) {
-                SearchIndex.search(all, query) { ensureActive() }
+                collapseResults(SearchIndex.search(all, query) { ensureActive() })
             }
             resultsAdapter.submit(results, showKind = true)
             resultsList.scrollToPosition(0)
@@ -829,6 +1022,21 @@ class MainActivity : AppCompatActivity() {
         } else {
             playFrom(resultsAdapter.items, position)
         }
+    }
+
+    /** One row per series and per movie title (the playlist repeats them once per genre). */
+    private fun collapseResults(list: List<Channel>): List<Channel> {
+        val seen = HashSet<String>()
+        val out = ArrayList<Channel>(list.size)
+        for (c in list) {
+            if (c.kind == Kind.VOD) {
+                val info = VodLibrary.episodeInfo(c.name)
+                val key = if (info != null) "s:" + VodLibrary.seriesKey(info.series) else "m:" + c.nameKey
+                if (!seen.add(key)) continue
+            }
+            out.add(c)
+        }
+        return out
     }
 
     /** Leaves search mode without triggering another search. */
@@ -992,7 +1200,7 @@ class MainActivity : AppCompatActivity() {
         playerView.useController = false
         playerView.visibility = View.GONE
         overlay.visibility = View.GONE
-        browseView.visibility = View.VISIBLE
+        browseView.visibility = if (isSeriesOpen) View.GONE else View.VISIBLE
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         restoreFocus(wasVod)
     }
@@ -1000,6 +1208,12 @@ class MainActivity : AppCompatActivity() {
     /** Back on the browse screen: refresh progress / history and land somewhere sensible. */
     private fun restoreFocus(wasVod: Boolean) {
         when {
+            isSeriesOpen -> {
+                // Back on the series page: updated progress, focus on the episode just watched
+                val played = openEpisodes.getOrNull(playingIndex)
+                bindSeriesPage(focusEpisode = played)
+                if (played == null) seriesPlay.requestFocus()
+            }
             isSearching && resultsAdapter.items === playingList -> focusRow(resultsList, playingIndex)
             isSearching -> focusRow(resultsList, 0)
             currentKind == Kind.VOD -> {
@@ -1058,6 +1272,11 @@ class MainActivity : AppCompatActivity() {
         if (isPlaying) {
             val handled = if (currentIsVod) handleVodKey(event) else handleLiveKey(event)
             return handled || super.dispatchKeyEvent(event)
+        }
+        // Back on the series page returns to where it was opened from
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && isSeriesOpen) {
+            if (event.action == KeyEvent.ACTION_UP) closeSeriesPage()
+            return true
         }
         // Back while searching clears the search instead of leaving the app
         if (event.keyCode == KeyEvent.KEYCODE_BACK && isSearching) {

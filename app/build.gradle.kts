@@ -11,11 +11,29 @@ android {
         applicationId = "com.sai.privateiptv"
         minSdk = 21
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.12-prototype"
+        versionCode = 13
+        versionName = "0.13-prototype"
+    }
+
+    // Permanent signing key (from the repository's Actions secrets). With it, every build can
+    // be installed over the previous one, keeping watch history and settings. Without it
+    // (secrets not set), Android's throwaway debug key is used, as before.
+    val stableKeystore = System.getenv("SIGNING_KEYSTORE")?.let { file(it) }?.takeIf { it.exists() }
+    signingConfigs {
+        if (stableKeystore != null) {
+            create("stable") {
+                storeFile = stableKeystore
+                storePassword = System.getenv("SIGNING_STORE_PASSWORD")
+                keyAlias = System.getenv("SIGNING_KEY_ALIAS")
+                keyPassword = System.getenv("SIGNING_STORE_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
+        getByName("debug") {
+            signingConfigs.findByName("stable")?.let { signingConfig = it }
+        }
         release {
             isMinifyEnabled = false
         }

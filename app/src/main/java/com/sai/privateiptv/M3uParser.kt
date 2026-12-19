@@ -18,6 +18,8 @@ class Channel(
     val groupKey: String,
     /** Normalized name for search (lowercase, no accents or punctuation). */
     val nameKey: String = SearchIndex.normalize(name),
+    /** Running time from #EXTINF in seconds, or -1 when unknown (live channels). */
+    val durationSec: Int = -1,
 ) {
     /** YouTube / Twitch pages are not media streams; they get handed to the matching app. */
     val isExternal: Boolean = EXTERNAL_HOSTS.any { url.contains(it, ignoreCase = true) }
@@ -104,13 +106,15 @@ object M3uParser {
             .ifBlank { url }
         val title = groupTitle?.takeIf { it.isNotBlank() } ?: "Other"
         val (group, groupKey) = groups.getOrPut(title) { title to SearchIndex.normalize(title) }
+        val duration = duration(info)
         return Channel(
             name = name,
             url = url,
             logo = logo,
             group = group,
-            kind = classify(url, group, duration(info), type),
+            kind = classify(url, group, duration, type),
             groupKey = groupKey,
+            durationSec = if (duration != null && duration > 0) duration else -1,
         )
     }
 

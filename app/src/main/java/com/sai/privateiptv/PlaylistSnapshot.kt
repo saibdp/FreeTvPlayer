@@ -19,7 +19,7 @@ import java.io.FileOutputStream
  */
 object PlaylistSnapshot {
     private const val MAGIC = 0x50495456 // "PITV"
-    private const val VERSION = 1
+    private const val VERSION = 2 // 2: + running time
     private const val TAG_ENTRY: Byte = 1
     private const val TAG_END: Byte = 0
 
@@ -48,6 +48,7 @@ object PlaylistSnapshot {
             )
             out.writeUTF(c.name)
             out.writeUTF(c.nameKey)
+            out.writeInt(c.durationSec)
             writeRef(groups, c.group) { out.writeUTF(c.group); out.writeUTF(c.groupKey) }
             writeSplit(c.url)
             c.logo?.let { writeSplit(it) }
@@ -111,6 +112,7 @@ object PlaylistSnapshot {
                     val flags = input.readByte().toInt()
                     val name = input.readUTF()
                     val nameKey = input.readUTF()
+                    val durationSec = input.readInt()
                     val g = input.readInt()
                     val gi = if (g >= 0) {
                         g
@@ -130,6 +132,7 @@ object PlaylistSnapshot {
                             kind = if (flags and 1 != 0) Kind.VOD else Kind.LIVE,
                             groupKey = groupKeys[gi],
                             nameKey = nameKey,
+                            durationSec = durationSec,
                         ),
                     )
                     if (channels.size % 10_000 == 0) onProgress(channels.size)
